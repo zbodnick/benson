@@ -2,6 +2,27 @@ import XCTest
 @testable import JarvisCore
 
 final class ExpectedEffectsTests: XCTestCase {
+    func testReturnPermissionIsNotInferredFromPayloadAndIsConsumedOnce() {
+        typealias Chain = ExpectedEffects<Int>
+        XCTAssertTrue(Chain.isReturn(["cmd+Enter"]))
+        XCTAssertTrue(Chain.isReturn(["shift", "return"]))
+        XCTAssertFalse(Chain.isReturn(["cmd", "a"]))
+        XCTAssertTrue(Chain.isReturn(["kp_enter"]))
+        XCTAssertFalse(Chain.explicitSubmit("type send it tomorrow", searchField: false))
+        XCTAssertFalse(Chain.explicitSubmit("send Alex a message, actually just draft it", searchField: false))
+        XCTAssertFalse(Chain.explicitSubmit("search for trains\ncancel", searchField: true))
+        XCTAssertFalse(Chain.explicitSubmit("Search the site for trains", searchField: false))
+        XCTAssertTrue(Chain.explicitSubmit("Search the site for trains", searchField: true))
+        var effects = Chain()
+        effects.verified(14)
+        effects.consumeSubmit()
+        effects.observedDesktop()
+        XCTAssertTrue(effects.submitted)
+        XCTAssertNil(effects.edit)
+        effects.verified(15)
+        XCTAssertFalse(effects.submitted)
+    }
+
     func testStreamEditRequiresReceiptForPostStreamSubmit() {
         var effects = ExpectedEffects<Int>()
         effects.verified(12)

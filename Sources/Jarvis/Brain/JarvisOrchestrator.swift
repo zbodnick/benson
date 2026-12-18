@@ -4213,6 +4213,9 @@ public final class JarvisOrchestrator {
         private let frame: CapturedFrame?
         private let desktop: DesktopContextSnapshot
         private let continuation: AsyncStream<ActionStep>.Continuation
+        // The provider can already have queued the next action while a click
+        // is in flight. Look ahead without waiting for another network token.
+        private let bindingHints = OSAllocatedUnfairLock(initialState: [Bool]())
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
 
@@ -4244,7 +4247,15 @@ public final class JarvisOrchestrator {
         }
 
         nonisolated func yield(_ step: ActionStep) {
-            continuation.yield(step)
+            bindingHints.withLock { hints in
+                hints.append(ExpectedEffects<TextEditReceipt>.needsBinding(step.op))
+                continuation.yield(step)
+            }
+        }
+
+        private var nextStepBindsFocus: Bool {
+            let index = executedCount + 1
+            return bindingHints.withLock { $0.indices.contains(index) && $0[index] }
         }
 
         func finish() async {
@@ -4286,6 +4297,9 @@ public final class JarvisOrchestrator {
 
                 // B9: Apply inter-action settle sleep strictly BEFORE action index >= 1 (subtracting elapsed SSE wait)
                 // so the final streamed action NEVER wastes 65 ms sleeping after completion!
+                if ExpectedEffects<TextEditReceipt>.needsBinding(action.op), orchestrator.effects.focusPoint != nil {
+                    pendingSettleNs = 0
+                }
                 if executedCount > 0 && pendingSettleNs > 0 {
                     let elapsedNs = UInt64(max(0.0, (CFAbsoluteTimeGetCurrent() - lastActionFinishedAt) * 1_000_000_000.0))
                     if pendingSettleNs > elapsedNs {
@@ -4316,6 +4330,7 @@ public final class JarvisOrchestrator {
                 let isHardwareInput = Self.isHardwareInputOp(action.op)
                 let wasWebTainted = orchestrator.sessionWebTainted
                 let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
+                    && !nextStepBindsFocus
                 let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
                 let exec: SingleExecResult
@@ -4407,7 +4422,7 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         return
                     case .executed(let rawExec, let preROIHash, let prePID):
-                        if (action.op == "click" || action.op == "double_click"),
+                        if (action.op == "click" || action.op == "double_click"), !nextStepBindsFocus,
                            !rawExec.failed,
                            let clickedPt = rawExec.clickedPoint,
                            let preROIHash, preROIHash != 0 {
@@ -4495,6 +4510,7 @@ public final class JarvisOrchestrator {
                     exec = res
                 }
 
+                guard !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else { return }
                 if (action.op == "annotate" || action.op == "draw") && !exec.failed {
                     didClearInlineDrawings = true
                 }
@@ -4915,6 +4931,7 @@ public final class JarvisOrchestrator {
                 }
             }
 
+            guard isTaskStillCurrent(taskID) else { break }
             if (action.op == "annotate" || action.op == "draw") && !exec.failed {
                 didClearInlineDrawings = true
             }
@@ -4974,7 +4991,26 @@ public final class JarvisOrchestrator {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
 
+        let chord = a.op == "key" ? [a.key ?? ""] : (a.op == "hotkey" ? a.keys ?? [] : [])
+        let isReturn = ExpectedEffects<TextEditReceipt>.isReturn(chord)
+        if let taskID, isReturn, effects.submitted {
+            let detail = "Return was already dispatched. Check the result before trying again."
+            stopForUnconfirmedEdit(taskID: taskID, detail: detail)
+            return SingleExecResult(detail, failed: true)
+        }
         if let taskID, let receipt = effects.prerequisite(for: a.op) {
+            if isReturn && !ExpectedEffects<TextEditReceipt>.explicitSubmit(activeUserCommand, searchField: receipt.target.isSearchField) {
+                let risk = SafetyRisk(
+                    reason: "Return could send the current draft.", summary: "Press Return after editing?",
+                    preview: receipt.target.appName, allowSessionRemember: false
+                )
+                guard allowConfirmation else { return SingleExecResult("Confirm Return", deferredRisk: risk) }
+                InputInjector.shared.setAgentActing(false)
+                guard await SafetyGate.shared.requestVerbalConfirmation(for: risk), isTaskStillCurrent(taskID) else {
+                    return SingleExecResult("Return cancelled.", deferredRisk: risk, userCancelled: true)
+                }
+                state.phase = .acting
+            }
             // This runs after the outer safety/confirmation path, including when
             // a stream hands its remaining actions to the batch runner.
             let valid = await TextStep.perform {
@@ -5514,19 +5550,19 @@ public final class JarvisOrchestrator {
             }.value
             return SingleExecResult("scrolled")
 
-        case "hotkey":
-            guard let keys = a.keys, !keys.isEmpty else { return SingleExecResult("missing keys", failed: true) }
-            let ok = await Task.detached(priority: .high) {
-                InputInjector.shared.pressHotkey(keys)
-            }.value
-            return SingleExecResult(ok ? "hotkey \(keys.joined(separator: "+"))" : "unknown hotkey \(keys.joined(separator: "+"))", failed: !ok)
-
-        case "key":
-            guard let key = a.key else { return SingleExecResult("missing key", failed: true) }
-            let ok = await Task.detached(priority: .high) {
-                InputInjector.shared.pressKey(key)
-            }.value
-            return SingleExecResult(ok ? "key \(key)" : "unknown key '\(key)' (use delete, return, escape, tab, etc.)", failed: !ok)
+        case "key", "hotkey":
+            guard let first = chord.first, !first.isEmpty else { return SingleExecResult("missing key", failed: true) }
+            let isKey = a.op == "key"
+            let dependentSubmit = isReturn && effects.edit != nil
+            if dependentSubmit { effects.consumeSubmit() }
+            let ok = await TextStep.perform {
+                guard !Task.isCancelled else { return false }
+                return isKey ? InputInjector.shared.pressKey(first) : InputInjector.shared.pressHotkey(chord)
+            }
+            if dependentSubmit {
+                return SingleExecResult(ok ? "Return dispatched once; application outcome not verified. Do not retry." : "Return not confirmed.", failed: !ok)
+            }
+            return SingleExecResult(ok ? "key \(chord.joined(separator: "+"))" : "unknown key", failed: !ok)
 
         case "open_app":
             guard let target = a.target else { return SingleExecResult("missing target", failed: true) }

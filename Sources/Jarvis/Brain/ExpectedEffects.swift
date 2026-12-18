@@ -6,6 +6,7 @@ struct ExpectedEffects<Receipt> {
     private(set) var focusPoint: CGPoint?
     private(set) var edit: Receipt?
     private(set) var needsObservation = false
+    private(set) var submitted = false
 
     mutating func observedDesktop() {
         // A new screen can supersede a missed click. It cannot prove the edit
@@ -17,6 +18,31 @@ struct ExpectedEffects<Receipt> {
     mutating func verified(_ receipt: Receipt) {
         edit = receipt
         focusPoint = nil
+        submitted = false
+    }
+
+    mutating func consumeSubmit() {
+        submitted = true
+        edit = nil
+    }
+
+    static func isReturn(_ keys: [String]) -> Bool {
+        keys.contains { key in
+            key.split(separator: "+").contains { token in
+                ["return", "enter", "kp_enter", "↩", "⌅"].contains(token.trimmingCharacters(in: .whitespaces).lowercased())
+            }
+        }
+    }
+
+    /// Only unambiguous leading commands can supply intent without asking.
+    /// A word such as “send” inside the dictated body is not authorization.
+    static func explicitSubmit(_ command: String, searchField: Bool) -> Bool {
+        let text = command.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.contains("\n"),
+              !["don't", "don’t", "do not", "draft", "instead", "cancel", "actually"].contains(where: text.contains)
+        else { return false }
+        if text == "press enter" || text == "press return" { return true }
+        return searchField && ["search ", "google ", "look up "].contains(where: text.hasPrefix)
     }
 
     mutating func record(op: String, failed: Bool, point: CGPoint?, mutatingUI: Bool) {
