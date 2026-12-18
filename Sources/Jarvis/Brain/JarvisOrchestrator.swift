@@ -282,8 +282,6 @@ public final class JarvisOrchestrator {
     private var sessionWebTainted: Bool = false
     /// Trusted public hostnames explicitly named by the user or returned by `web_search` in this session.
     private var allowedWebHosts: Set<String> = []
-    /// Tracks an app/URL already speculatively opened mid-speech (including its in-flight task) so Turn 1 / Tier-0 never race or open duplicate tabs!
-    private var lastSpeculativePreOpen: (target: SpeculativeTarget, timestamp: Date, task: Task<ToolExecResult, Never>)?
     /// C2: Explicit 1:1 Retina zoom crop requested by the model via `zoom` tool for the very next turn.
     private var pendingZoomRequest: (center: CGPoint, size: CGSize?)?
     /// C13: Active CDP tab targeted by zero-hijack Background Mode browser automation.
@@ -689,8 +687,8 @@ public final class JarvisOrchestrator {
 
     // MARK: - Speculative Early Draft-and-Cancel (~190 ms acoustic pause)
 
-    /// Skip speculative Turn-1 LLM drafts when a mid-speech app/URL pre-open is already in flight
-    /// (page hasn't settled yet) OR when open-session Gemini Decision 2 audio-tonality triage should run on the real WAV clip.
+    /// Avoid planning against the current screen for a pending navigation, or
+    /// before audio triage on the final WAV.
     public nonisolated static func shouldSkipSpeculativeDraft(
         hasPendingPreOpen: Bool,
         fromOpenSession: Bool,
@@ -726,7 +724,7 @@ public final class JarvisOrchestrator {
               !Self.looksLikeFastPathCandidate(trimmed),
               !Self.shouldReadClipboardContext(for: trimmed),
               Self.parseSystemAudioEarRequest(from: trimmed) == nil else { return }
-        let pendingOpen = lastSpeculativePreOpen.map { Date().timeIntervalSince($0.timestamp) < 12 } ?? false
+        let pendingOpen = WakeAndSTTManager.extractSpeculativeTarget(from: trimmed) != nil
         guard !Self.shouldSkipSpeculativeDraft(
             hasPendingPreOpen: pendingOpen, fromOpenSession: fromOpenSession,
             hasGeminiDecisionKey: AppState.shared.hasGeminiDecisionKey
@@ -770,7 +768,7 @@ public final class JarvisOrchestrator {
             guard await self.validate(warm, for: request.image) == .full else { return nil }
             let memorySnippet = JarvisMemoryStore.shared.loadPromptSnippet()
             let turnText = Self.composeTurnText(
-                command: trimmed, preOpenedNote: nil, turn: 1, defaultBrowser: policy.defaultBrowser,
+                command: trimmed, turn: 1, defaultBrowser: policy.defaultBrowser,
                 desktop: warm.desktop, cdpSummary: warm.cdpInfo, frame: warm.frame,
                 cursorGlobal: request.image.cursor, previousResults: [], liveSteering: [],
                 unchangedStreak: 0, repetitionHint: nil, shellAllowed: context.shellAllowed,
@@ -1094,43 +1092,11 @@ public final class JarvisOrchestrator {
         warmPerception = nil
     }
 
-    /// Skydive-style mid-speech pre-launch: starts opening/focusing the target app or existing browser tab
-    /// WHILE the user is still finishing their sentence, cutting 3–5 seconds & a full LLM turn!
+    /// A partial destination is only a hint. Opening a site, activating a window
+    /// or granting a host must wait for final speech and normal policy checks.
     public func handleSpeculativeTarget(_ target: SpeculativeTarget) {
-        let state = AppState.shared
-        let privacyOn = state.enablePrivacyShield
-        let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
-
-        if case .app(let appName) = target,
-           privacyOn,
-           PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: "", userExcludedApps: excludedApps) {
-            return
-        }
-
-        let bgMode = state.backgroundModeEnabled
-        let allowReuse = state.enableShellAndAppleScript
-        let cdpPort: Int? = state.enableBrowserCDP ? state.cdpPort : nil
-        cancelWarmPerception()
-        state.appendLog("Pre-opening while listening: \(target.displayLabel)")
-
-        let preTask = Task<ToolExecResult, Never> { @MainActor in
-            switch target {
-            case .app(let appName):
-                return await SystemToolsEngine.shared.openApp(appName, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            case .url(let url, _):
-                if let host = URL(string: url)?.host?.lowercased() {
-                    self.allowedWebHosts.insert(host)
-                }
-                self.sessionWebTainted = true
-                return await SystemToolsEngine.shared.openURL(
-                    url,
-                    allowTabReuse: allowReuse,
-                    activateBrowser: !bgMode,
-                    cdpPort: cdpPort
-                )
-            }
-        }
-        lastSpeculativePreOpen = (target, Date(), preTask)
+        cancelSpeculativeDraft()
+        warmTurn1Perception(partialCommand: "open " + target.displayLabel)
     }
 
     public func handleUserCommand(_ command: String, fromOpenSession: Bool = false, untrustedOrigin: Bool = false) {
@@ -1349,7 +1315,6 @@ public final class JarvisOrchestrator {
         lastLLMCallAt = nil
         sessionWebTainted = false
         allowedWebHosts.removeAll()
-        lastSpeculativePreOpen = nil
         pendingZoomRequest = nil
         backgroundCDPTabID = nil
         SafetyGate.shared.clearSessionAllowlist()
@@ -1538,7 +1503,6 @@ public final class JarvisOrchestrator {
         if let localReply = fastPath.reply {
             cancelDraftIfUnused()
             guard isTaskStillCurrent(taskID) else { return }
-            lastSpeculativePreOpen = nil
             let ms = elapsedMs(since: start, clock: clock)
             state.lastLatencyMs = ms
             if !state.isScreenRecording && (state.screenRecordingCountdown ?? 0) == 0 {
@@ -1616,40 +1580,12 @@ public final class JarvisOrchestrator {
             }
         }
 
-        // Await & verify any matching speculative mid-speech pre-open so Turn 1 sees the actual loaded page!
-        var preOpenedNote: String? = nil
-        if let pre = lastSpeculativePreOpen,
-           Date().timeIntervalSince(pre.timestamp) < 12.0,
-           Self.commandMatchesSpeculativeTarget(command, target: pre.target) {
-            // A real pre-open matched this command — show the "Thinking" orb immediately while the page finishes loading!
-            state.phase = .thinking
-            StatusPillController.shared.syncNow(appState: state)
-            let preRes = await pre.task.value
-            guard isTaskStillCurrent(taskID) else {
-                cancelDraftIfUnused()
-                return
-            }
-            if preRes.ok {
-                preOpenedNote = pre.target.displayLabel
-                if !preRes.output.contains("Focused existing ") {
-                    ScreenVisionEngine.shared.invalidateBufferedFrame()
-                    let preFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-                    let preWinFrame = await Self.focusedWindowHintOffMain(for: preFrontPID)?.frame
-                    await ScreenVisionEngine.shared.waitForScreenSettle(
-                        windowFrame: preWinFrame,
-                        cursorGlobalPoint: InputInjector.shared.currentMouseLocation(),
-                        maxWaitMs: 900
-                    )
-                }
-            }
-        }
-        lastSpeculativePreOpen = nil
         guard isTaskStillCurrent(taskID) else {
             cancelDraftIfUnused()
             return
         }
 
-        var forceScreenshot = preOpenedNote != nil || shouldStartWithVision(command: command) || Self.looksLikeCursorThisCommand(command)
+        var forceScreenshot = shouldStartWithVision(command: command) || Self.looksLikeCursorThisCommand(command)
         var forceDeep = shouldStartWithDeep(command: command)
         var lastFrame: CapturedFrame?
         var lastClickGlobalPoint: CGPoint?
@@ -1690,7 +1626,7 @@ public final class JarvisOrchestrator {
 
             var readyDraft: PrewarmedPerception?
             if turn == 1, let draft = matchingDraft {
-                if preOpenedNote == nil, pendingSteer.isEmpty {
+                if pendingSteer.isEmpty {
                     readyDraft = await promotablePerception(draft)
                 }
                 if readyDraft == nil {
@@ -1825,7 +1761,6 @@ public final class JarvisOrchestrator {
                 let modelID = route.modelID(for: tier)
                 let turnText = Self.composeTurnText(
                     command: nil,
-                    preOpenedNote: nil,
                     turn: turn,
                     defaultBrowser: defaultBrowser,
                     desktop: desktop,
@@ -1941,7 +1876,7 @@ public final class JarvisOrchestrator {
                 let explicitZoom = pendingZoomRequest
                 pendingZoomRequest = nil
                 let effectivePreferWindowCrop = (explicitZoom != nil) ? false : preferWindowCrop
-                let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && preOpenedNote == nil && Self.isPureNonVisualCommand(command)
+                let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && Self.isPureNonVisualCommand(command)
                 let preVision = !pureNonVisual && ((explicitZoom != nil) || forceScreenshot || (turn >= 2 && appIsVisual) || appIsVisual)
                 let axCap = (preVision || turn >= 2) ? 64 : 90
                 let retryMarkerPt: CGPoint? = (unchangedScreenStreak >= 1 || lastClickROIUnchanged) ? lastClickGlobalPoint : nil
@@ -2006,7 +1941,7 @@ public final class JarvisOrchestrator {
                 var warmDesktop: DesktopContextSnapshot?
                 var warmContext: PrewarmedPerception?
                 var warmImage: PrewarmedPerception?
-                if turn == 1, preOpenedNote == nil, retryMarkerPt == nil, explicitZoom == nil {
+                if turn == 1, retryMarkerPt == nil, explicitZoom == nil {
                     let image = PredictionImage(
                         preferWindow: effectivePreferWindowCrop, cursor: cursorPt, retinaCenter: retinaCenter,
                         maxWidth: shotMaxWidth, wantsVision: preVision, nonVisual: pureNonVisual
@@ -2285,7 +2220,6 @@ public final class JarvisOrchestrator {
 
                 let turnText = Self.composeTurnText(
                     command: turn == 1 ? command : nil,
-                    preOpenedNote: turn == 1 ? preOpenedNote : nil,
                     turn: turn,
                     defaultBrowser: defaultBrowser,
                     desktop: desktop,
@@ -3726,20 +3660,6 @@ public final class JarvisOrchestrator {
             if !targetRaw.isEmpty, !Self.looksLikeMultiStepGoal(targetRaw), targetRaw.split(separator: " ").count <= 3 {
                 // 1. Website / domain match ("open YouTube", "go to github.com", "open X")
                 if case .url(let urlStr, _) = WakeAndSTTManager.resolveSiteOrAppTarget(for: targetRaw) {
-                    // Reuse any in-flight speculative pre-open for this exact URL instead of opening a duplicate tab!
-                    if let pre = lastSpeculativePreOpen,
-                       Date().timeIntervalSince(pre.timestamp) < 12.0,
-                       case .url(let preURL, _) = pre.target,
-                       preURL == urlStr {
-                        lastSpeculativePreOpen = nil
-                        let res = await pre.task.value
-                        if res.ok {
-                            sessionWebTainted = true
-                            ScreenVisionEngine.shared.invalidateBufferedFrame()
-                            recordTier0SessionExchange(command: raw, summary: "open_url \(urlStr)")
-                            return ("", nil)
-                        }
-                    }
                     let step = ActionStep(
                         op: "open_url", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
                         dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
@@ -3773,26 +3693,6 @@ public final class JarvisOrchestrator {
                 }
                 // 2. Installed macOS app match ("open Safari", "open WhatsApp")
                 let canonical = Self.canonicalAppName(targetRaw)
-                if let pre = lastSpeculativePreOpen,
-                   Date().timeIntervalSince(pre.timestamp) < 12.0,
-                   case .app(let preApp) = pre.target,
-                   preApp.caseInsensitiveCompare(canonical) == .orderedSame {
-                    lastSpeculativePreOpen = nil
-                    let res = await pre.task.value
-                    if res.ok {
-                        Task { @MainActor [weak self] in
-                            await self?.autoFillOpenedAppWindowIfAppropriate(
-                                appName: canonical,
-                                excludedApps: excludedApps,
-                                privacyEnabled: privacyOn,
-                                wasAlreadyRunning: true
-                            )
-                        }
-                        ScreenVisionEngine.shared.invalidateBufferedFrame()
-                        recordTier0SessionExchange(command: raw, summary: "open_app \(canonical)")
-                        return ("", nil)
-                    }
-                }
                 let step = ActionStep(
                     op: "open_app", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
                     dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: canonical,
@@ -6580,7 +6480,6 @@ public final class JarvisOrchestrator {
 
     private nonisolated static func composeTurnText(
         command: String?,
-        preOpenedNote: String?,
         turn: Int,
         defaultBrowser: String,
         desktop: DesktopContextSnapshot,
@@ -6604,9 +6503,6 @@ public final class JarvisOrchestrator {
             parts.append("USER COMMAND: \(command)")
         } else {
             parts.append("OBSERVATION AFTER TURN \(turn - 1):")
-        }
-        if let preOpenedNote {
-            parts.append("ALREADY PRE-OPENED WHILE USER WAS SPEAKING: \(preOpenedNote) — IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!")
         }
 
         let nonce = String(UUID().uuidString.prefix(8)).lowercased()
@@ -7181,24 +7077,6 @@ public final class JarvisOrchestrator {
             return current.stepped(by: -1)
         }
         return nil
-    }
-
-    private nonisolated static func commandMatchesSpeculativeTarget(_ command: String, target: SpeculativeTarget) -> Bool {
-        if let extracted = WakeAndSTTManager.extractSpeculativeTarget(from: command), extracted == target {
-            return true
-        }
-        let low = command.lowercased()
-        switch target {
-        case .app(let name):
-            return low.contains(name.lowercased()) || low.contains(name.lowercased().split(separator: " ").first ?? "")
-        case .url(let urlStr, let label):
-            if low.contains(label.lowercased()) { return true }
-            if let host = URL(string: urlStr)?.host?.lowercased() {
-                let stripped = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-                if low.contains(stripped) { return true }
-            }
-            return false
-        }
     }
 
     private nonisolated static func looksLikeMultiStepGoal(_ text: String) -> Bool {
