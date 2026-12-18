@@ -3039,6 +3039,61 @@ public final class JarvisOrchestrator {
         }.value
     }
 
+    /// Final commands only. Validate the exact operation against live state before
+    /// sending it to the same URL and key paths used by the other Tier 0 commands.
+    private func executeLocalBrowserCommand(_ plan: LocalBrowserCommand, raw: String, taskID: UUID?) async -> String? {
+        guard let step = plan.action else { return nil }
+        if let taskID, !isTaskStillCurrent(taskID) { return "" }
+        let state = AppState.shared
+        let privacyOn = state.enablePrivacyShield
+        let excluded = privacyOn ? state.excludedAppNameSet() : Set<String>()
+        let front = NSWorkspace.shared.frontmostApplication
+        let name = front?.localizedName ?? ""
+        let bundle = front?.bundleIdentifier ?? ""
+        if let risk = SafetyGate.evaluateRisk(
+            for: step, frontmostApp: name, frontmostBundleID: bundle, excludedAppNames: excluded,
+            webTainted: sessionWebTainted, allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacyOn
+        ) {
+            return risk.hardBlocked ? risk.summary : nil
+        }
+
+        switch plan {
+        case .selectTab:
+            guard LocalBrowserCommand.supportsTabSelection(
+                bundleID: bundle,
+                secureInput: InputInjector.shared.isSecureInputActive(),
+                background: state.backgroundModeEnabled
+            ), let pid = front?.processIdentifier, let keys = step.keys else { return nil }
+            await runTier0KeyAction {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      !InputInjector.shared.isSecureInputActive() else { return }
+                InputInjector.shared.pressHotkey(keys)
+            }
+            return ""
+        case .search(let url), .navigate(let url):
+            if privacyOn && PrivacyAppPolicy.isPrivacyBlocked(
+                appName: SystemToolsEngine.preferredBrowserName(), bundleID: "", userExcludedApps: excluded
+            ) {
+                return "Browser excluded by Privacy Shield."
+            }
+            let result = await SystemToolsEngine.shared.openURL(
+                url.absoluteString,
+                allowTabReuse: plan == .navigate(url) && state.enableShellAndAppleScript,
+                activateBrowser: !state.backgroundModeEnabled,
+                cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
+            )
+            guard result.ok else { return nil }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            if let taskID, !isTaskStillCurrent(taskID) { return "" }
+            sessionWebTainted = true
+            if let host = url.host?.lowercased() { allowedWebHosts.insert(host) }
+            recordTier0SessionExchange(command: raw, summary: "open_url \(url.absoluteString)")
+            return ""
+        case .unrelated, .deferToModel:
+            return nil
+        }
+    }
+
     private func tryLocalFastPath(
         _ raw: String,
         fromOpenSession: Bool = false,
@@ -3069,6 +3124,23 @@ public final class JarvisOrchestrator {
         // from casual open-mic speech without an explicit wake word or 2+ word phrase!
         if fromOpenSession && (Self.explicitOnlySingleWordTier0.contains(rawLow) || Self.explicitOnlySingleWordTier0.contains(low)) {
             return (nil, nil)
+        }
+
+        // Preserve saved shortcut priority. Claim browser requests before loose
+        // substring parsers can mistake query text for a separate instruction.
+        let shortcut = expansionDepth == 0
+            ? JarvisShortcutStore.shared.lookup(command: low) ?? JarvisShortcutStore.shared.lookup(command: rawLow)
+            : nil
+        if shortcut == nil {
+            let plan = Self.resolveLocalBrowserCommand(
+                from: raw, cleaned: cleanedRaw, fromOpenSession: fromOpenSession, untrustedOrigin: untrustedOrigin
+            )
+            switch plan {
+            case .unrelated: break
+            case .deferToModel: return (nil, nil)
+            case .search, .navigate, .selectTab:
+                return (await executeLocalBrowserCommand(plan, raw: raw, taskID: taskID), nil)
+            }
         }
 
         // Instant $0 voice control for reasoning / effort level (e.g. "change reasoning to extra high", "lowest effort")
@@ -3168,9 +3240,7 @@ public final class JarvisOrchestrator {
         }
 
         // Expand saved voice shortcut (max depth 1; every non-Tier-0 step flows through `runCommandPipeline` & `SafetyGate`).
-        if expansionDepth == 0,
-           let shortcut = JarvisShortcutStore.shared.lookup(command: low) ?? JarvisShortcutStore.shared.lookup(command: rawLow),
-           !shortcut.steps.isEmpty {
+        if let shortcut, !shortcut.steps.isEmpty {
             var lastReply = ""
             var ranPipeline = false
             for stepCmd in shortcut.steps {
@@ -3552,41 +3622,6 @@ public final class JarvisOrchestrator {
         let frontName = frontApp?.localizedName ?? ""
         let frontBundle = frontApp?.bundleIdentifier ?? ""
         let frontPID = frontApp?.processIdentifier ?? 0
-
-        // Direct search URL ("google <q>", "search youtube/github/reddit/amazon/google for <q>")
-        if let searchURL = Self.resolveDirectSearchURL(from: effectiveRaw) {
-            let urlStr = searchURL.absoluteString
-            let step = ActionStep(
-                op: "open_url", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
-                dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
-                url: urlStr, query: nil, script: nil, command: nil, ms: nil, label: nil
-            )
-            if SafetyGate.evaluateRisk(
-                for: step,
-                frontmostApp: frontName,
-                frontmostBundleID: frontBundle,
-                excludedAppNames: excludedApps,
-                webTainted: sessionWebTainted,
-                allowedWebHosts: allowedWebHosts,
-                privacyShieldEnabled: privacyOn
-            ) == nil {
-                if !untrustedOrigin, let host = searchURL.host?.lowercased() {
-                    allowedWebHosts.insert(host)
-                }
-                let res = await SystemToolsEngine.shared.openURL(
-                    urlStr,
-                    allowTabReuse: false,
-                    activateBrowser: !state.backgroundModeEnabled,
-                    cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
-                )
-                if res.ok {
-                    sessionWebTainted = true
-                    ScreenVisionEngine.shared.invalidateBufferedFrame()
-                    recordTier0SessionExchange(command: raw, summary: "open_url \(urlStr)")
-                    return ("", nil)
-                }
-            }
-        }
 
         let typeSource = strippedRaw.lowercased().hasPrefix("type ")
             ? strippedRaw
@@ -6252,40 +6287,25 @@ public final class JarvisOrchestrator {
         return factualStems.contains { cleaned.hasPrefix($0) }
     }
 
-    /// Resolves direct Tier-0 web search commands (`google <q>`, `search youtube/github/reddit/amazon/google for <q>`)
-    /// into a URL-encoded public HTTPS URL verified by `WebSearchEngine.isSafePublicHTTPURL`.
-    public nonisolated static func resolveDirectSearchURL(from raw: String) -> URL? {
+    nonisolated static func resolveLocalBrowserCommand(
+        from raw: String, cleaned: String? = nil, fromOpenSession: Bool = false, untrustedOrigin: Bool = false
+    ) -> LocalBrowserCommand {
         let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
-        let cleaned = stripLeadingFillersAndPoliteLead(raw).trimmingCharacters(in: trimChars)
-        let low = cleaned.lowercased()
-        guard !low.isEmpty, low.count <= 240, !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(low) else {
-            return nil
+        let cleaned = cleaned ?? stripLeadingFillersAndPoliteLead(raw).trimmingCharacters(in: trimChars)
+        let plan = LocalBrowserCommand.compile(cleaned, fromOpenSession: fromOpenSession, untrustedOrigin: untrustedOrigin)
+        guard plan != .unrelated else { return plan }
+        guard cleaned.count <= 240, raw.rangeOfCharacter(from: .controlCharacters) == nil,
+              !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(cleaned) else { return .deferToModel }
+        switch plan {
+        case .search(let url), .navigate(let url):
+            return WebSearchEngine.isSafePublicHTTPURL(url) ? plan : .deferToModel
+        default:
+            return plan
         }
-        let templates: [(prefix: String, base: String)] = [
-            ("search on google for ", "https://www.google.com/search?q="),
-            ("search google for ", "https://www.google.com/search?q="),
-            ("search on youtube for ", "https://www.youtube.com/results?search_query="),
-            ("search youtube for ", "https://www.youtube.com/results?search_query="),
-            ("search on github for ", "https://github.com/search?q="),
-            ("search github for ", "https://github.com/search?q="),
-            ("search on reddit for ", "https://www.reddit.com/search/?q="),
-            ("search reddit for ", "https://www.reddit.com/search/?q="),
-            ("search on amazon for ", "https://www.amazon.com/s?k="),
-            ("search amazon for ", "https://www.amazon.com/s?k="),
-            ("google for ", "https://www.google.com/search?q="),
-            ("google ", "https://www.google.com/search?q=")
-        ]
-        guard let match = templates.first(where: { low.hasPrefix($0.prefix) }) else { return nil }
-        let query = String(cleaned.dropFirst(match.prefix.count)).trimmingCharacters(in: trimChars)
-        guard !query.isEmpty, query.count <= 200 else { return nil }
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&=+#?")
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed),
-              !encoded.isEmpty,
-              let url = URL(string: match.base + encoded),
-              WebSearchEngine.isSafePublicHTTPURL(url) else {
-            return nil
-        }
+    }
+
+    public nonisolated static func resolveDirectSearchURL(from raw: String) -> URL? {
+        guard case .search(let url) = resolveLocalBrowserCommand(from: raw) else { return nil }
         return url
     }
 
@@ -6381,7 +6401,7 @@ public final class JarvisOrchestrator {
         if JarvisShortcutStore.parseVoiceCommand(cleaned) != nil { return true }
         if JarvisShortcutStore.shared.lookup(command: low) != nil { return true }
         if parseYouTubeSeekDigit(from: cleaned) != nil { return true }
-        if resolveDirectSearchURL(from: cleaned) != nil { return true }
+        if resolveLocalBrowserCommand(from: raw, cleaned: cleaned).action != nil { return true }
         if parseTabIndexDigit(from: low) != nil { return true }
         if low.hasPrefix("type ") || low.hasPrefix("dictate ") { return true }
         let navPrefixes = [
