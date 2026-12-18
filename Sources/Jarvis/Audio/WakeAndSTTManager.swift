@@ -1084,14 +1084,14 @@ public final class WakeAndSTTManager {
     public var onSpeculativeDraftCancelled: (() -> Void)?
     public var onSpeechOnset: (() -> Void)?
     public var onPerceptionWarmup: ((String) -> Void)?
-    public var onLiveDictationStart: ((String?) -> Bool)?
-    public var onLiveDictationDelta: ((String) -> Void)?
-    public var onLiveDictationEnd: (() -> Void)?
+    public var onDictationStart: ((UUID, DictationMode) -> Bool)?
+    public var onDictationDelta: ((UUID, String) -> Void)?
+    public var onDictationEnd: ((UUID) -> Void)?
+    public var onDictationCancel: ((UUID?) -> Void)?
     public var onLiveScroll: ((LiveScrollStep) -> Void)?
     public var onEmergencyStop: (() -> Void)?
     public var onSleepListening: (() -> Void)?
     public var onConfirmationDecision: ((Bool) -> Void)?
-    public var onSmartDictationReady: ((String) -> Void)?
     /// Optional ~20 Hz voice-level callback active ONLY while `setListeningMeterActive(true)` (0% idle cost).
     public var onListeningVoiceLevel: (@MainActor (Float) -> Void)?
 
@@ -1175,13 +1175,19 @@ public final class WakeAndSTTManager {
     private var lastNormalizedCommand = ""
     private var lastCommandChangedAt: CFAbsoluteTime = 0
 
-    // Live streaming dictation state ("type what's up guys" / "type in the chat ...")
-    private var isLiveDictating = false {
-        didSet { syncEarlybirdGuessGate() }
+    private var liveDictation: LiveDictationCapture? {
+        didSet {
+            if (liveDictation == nil) != (oldValue == nil) { syncEarlybirdGuessGate() }
+        }
+    }
+    private var isLiveDictating: Bool { liveDictation != nil }
+    private var smartDictationID: UUID?
+    private var isCapturingSmartDictation: Bool {
+        capturedViaPushToTalk && pttModeAtCapture == .smartDictation
     }
 
     private func syncEarlybirdGuessGate() {
-        let enabled = isCommandActive && !isSteeringCapture && !isLiveDictating && !hasFiredSpeculativeTarget
+        let enabled = isCommandActive && !isSteeringCapture && !isLiveDictating && !isCapturingSmartDictation && !hasFiredSpeculativeTarget
         EarlybirdLocalSTT.shared.setGuessEnabled(enabled)
     }
 
@@ -1192,9 +1198,6 @@ public final class WakeAndSTTManager {
         let isDormant = isRunning && !awake && !isCommandActive && !isCommittingCommand
         EarlybirdLocalSTT.shared.setDormantWakeBias(phrase: isDormant ? word : nil)
     }
-    private var liveDictationDeclined = false
-    private var liveDictatedWords: [String] = []
-    private var liveDictationPrefixTyped = false
 
     // Instant 0ms live-partial scrolling & 10-second Scroll Flow ("scroll down ... more ... more ... up")
     private var liveScrolledStepCount = 0
@@ -1612,6 +1615,9 @@ public final class WakeAndSTTManager {
     }
 
     public func stopListening() {
+        onDictationCancel?(nil) // Includes an utterance already draining after EOS.
+        smartDictationID = nil
+        liveDictation = nil
         routeChangeTask?.cancel()
         routeChangeTask = nil
         isRunning = false
@@ -1650,10 +1656,6 @@ public final class WakeAndSTTManager {
         hasFiredSpeculativeDraft = false
         hasFiredPerceptionWarmup = false
         hasSentEndAudioFlush = false
-        isLiveDictating = false
-        liveDictationDeclined = false
-        liveDictatedWords = []
-        liveDictationPrefixTyped = false
         liveScrolledStepCount = 0
         isLiveScrollingPure = false
         lastLiveScrollDirection = nil
@@ -1987,6 +1989,12 @@ public final class WakeAndSTTManager {
         pttModeAtCapture = mode
         requestBox.markFreshManualStart(marginSeconds: 0.20)
         activateCommandCapture(initialCommand: "", asSteering: false, viaWakeWord: false, manualTrigger: true, baseline: "")
+        if mode == .smartDictation {
+            // Pin the recipient at key-down, before recognition or refinement can suspend.
+            AppState.shared.lastHeardPreview = ""
+            let id = UUID()
+            if onDictationStart?(id, .smart) == true { smartDictationID = id }
+        }
         // User controls endpoint via key release — cancel silence timer while holding key
         silenceTimer?.cancel()
         silenceTimer = nil
@@ -2013,6 +2021,7 @@ public final class WakeAndSTTManager {
 
     /// Cancel any in-flight cloud/Parakeet transcription refinement immediately on emergency stop.
     public func cancelPendingCloudSTT() {
+        cancelSmartDictation(id: smartDictationID)
         cloudRefineTask?.cancel()
         cloudRefineTask = nil
         steeringRefineTask?.cancel()
@@ -2033,6 +2042,8 @@ public final class WakeAndSTTManager {
     /// Called by `JarvisOrchestrator` when a command is launched externally (Notch Bar / Settings) so a stale
     /// voice capture timer can never overwrite the active task's phase to `.sleeping`.
     public func cancelPendingCaptureForExternalCommand() {
+        cancelSmartDictation(id: smartDictationID)
+        resetLiveDictationCapture()
         silenceTimer?.cancel()
         silenceTimer = nil
         resetSmartTurnPauseState(clearAudio: true)
@@ -2161,6 +2172,9 @@ public final class WakeAndSTTManager {
 
     private func beginRecognitionSession() {
         guard isRunning else { return }
+        resetLiveDictationCapture()
+        // A committed smart utterance may still be refining after the recognizer resets.
+        if isCapturingSmartDictation { cancelSmartDictation(id: smartDictationID) }
 
         // On native Earlybird-29M, reset encoder/decoder KV cache in O(1) — zero audio tap teardown!
         if usingEarlybird {
@@ -2183,10 +2197,6 @@ public final class WakeAndSTTManager {
             self.hasFiredSpeculativeDraft = false
             self.hasFiredPerceptionWarmup = false
             self.hasSentEndAudioFlush = false
-            self.isLiveDictating = false
-            self.liveDictationDeclined = false
-            self.liveDictatedWords = []
-            self.liveDictationPrefixTyped = false
             self.liveScrolledStepCount = 0
             self.isLiveScrollingPure = false
             self.baselineTextBeforeCapture = ""
@@ -2220,10 +2230,6 @@ public final class WakeAndSTTManager {
             self.hasFiredSpeculativeDraft = false
             self.hasFiredPerceptionWarmup = false
             self.hasSentEndAudioFlush = false
-            self.isLiveDictating = false
-            self.liveDictationDeclined = false
-            self.liveDictatedWords = []
-            self.liveDictationPrefixTyped = false
             self.liveScrolledStepCount = 0
             self.isLiveScrollingPure = false
             self.baselineTextBeforeCapture = ""
@@ -2274,10 +2280,6 @@ public final class WakeAndSTTManager {
         self.hasFiredSpeculativeDraft = false
         self.hasFiredPerceptionWarmup = false
         self.hasSentEndAudioFlush = false
-        self.isLiveDictating = false
-        self.liveDictationDeclined = false
-        self.liveDictatedWords = []
-        self.liveDictationPrefixTyped = false
         self.liveScrolledStepCount = 0
         self.isLiveScrollingPure = false
         self.baselineTextBeforeCapture = ""
@@ -2405,6 +2407,7 @@ public final class WakeAndSTTManager {
         // Next-word `guess` pre-open boost: only fire when Earlybird's latest committed words AND predicted continuation are confident.
         if isCommandActive,
            !isSteeringCapture,
+           !isCapturingSmartDictation,
            !isLiveDictating,
            !hasFiredSpeculativeTarget,
            !latestCommandText.isEmpty,
@@ -2545,11 +2548,17 @@ public final class WakeAndSTTManager {
 
     private func handleTranscript(_ fullText: String, isFinal: Bool) {
         guard !isEnrollingSpeaker else { return }
+        if isCapturingSmartDictation {
+            // Literal text, including "type …", "scroll", wake and sleep phrases.
+            // Never run command fast paths or expose it in the settings preview.
+            latestCommandText = fullText
+            return
+        }
         let lower = fullText.lowercased()
         let appState = AppState.shared
 
         let words = fullText.split(separator: " ")
-        appState.lastHeardPreview = words.suffix(8).joined(separator: " ")
+        appState.lastHeardPreview = isLiveDictating ? "" : words.suffix(8).joined(separator: " ")
 
         if lower.count < lastProcessedTranscriptLength {
             lastProcessedTranscriptLength = 0
@@ -2692,7 +2701,7 @@ public final class WakeAndSTTManager {
                 baseline: baselineTextBeforeCapture
             )
             if !cmd.isEmpty {
-                if !Self.looksLikeThirdPersonOrHypothetical(fullText) && Self.matchesUnambiguousSleepPhrase(in: cmd) {
+                if !isLiveDictating && !Self.looksLikeThirdPersonOrHypothetical(fullText) && Self.matchesUnambiguousSleepPhrase(in: cmd) {
                     onSleepListening?()
                     beginRecognitionSession()
                     return
@@ -2729,7 +2738,7 @@ public final class WakeAndSTTManager {
                 let effectiveFinal = isFinal && (!usingModernAnalyzer || hasSentEndAudioFlush)
 
                 // Option 1: Skydive-style live streaming dictation ("type in the chat what's up guys" types AS you speak!)
-                if !isSteeringCapture && !liveDictationDeclined {
+                if !isSteeringCapture {
                     processLiveDictationPartial(cmd, isFinal: effectiveFinal)
                 }
 
@@ -2900,7 +2909,7 @@ public final class WakeAndSTTManager {
         if normCommitted.count >= 2 {
             let a1 = normCommitted[normCommitted.count - 2]
             let a2 = normCommitted[normCommitted.count - 1]
-            if normTarget.count >= 2 {
+            if normTarget.count >= 2 && searchMin < normTarget.count - 1 {
                 var bestEnd: Int?
                 var bestDist = Int.max
                 for i in searchMin..<(normTarget.count - 1) {
@@ -2920,7 +2929,7 @@ public final class WakeAndSTTManager {
             }
         }
         if let lastWord = normCommitted.last, !lastWord.isEmpty {
-            let singleSearchMin = max(0, normCommitted.count - 3)
+            let singleSearchMin = min(normTarget.count, max(0, normCommitted.count - 3))
             var bestEnd: Int?
             var bestDist = Int.max
             for i in singleSearchMin..<normTarget.count where normTarget[i] == lastWord {
@@ -2943,48 +2952,45 @@ public final class WakeAndSTTManager {
         return (newWords, target)
     }
 
-    /// Streams newly finalized words directly to `onLiveDictationDelta` while holding back the
-    /// currently-mutating final partial word (flushed cleanly on `isFinal` / EOS) to avoid typos.
+    private func resetLiveDictationCapture() {
+        if let id = liveDictation?.id { onDictationCancel?(id) }
+        liveDictation = nil
+    }
+
+    private func cancelSmartDictation(id: UUID?) {
+        guard let id, smartDictationID == id else { return }
+        smartDictationID = nil
+        onDictationCancel?(id)
+    }
+
+    /// Hold back the mutable final word until EOS unless Earlybird already locked it.
     private func processLiveDictationPartial(_ cmd: String, isFinal: Bool) {
-        guard let match = Self.parseLiveDictation(from: cmd) else { return }
-
-        // Require explicit wake-word, manual trigger, OR an explicit target box ("type in the chat ...")
-        // so casual open-mic chatter ("type of thing") never starts typing randomly!
-        guard capturedViaWakeWord || capturedViaManualTrigger || match.targetBox != nil else { return }
-        let words = match.body.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !words.isEmpty else { return }
-
+        let match = Self.parseLiveDictation(from: cmd)
         if !isLiveDictating {
-            // Wait for at least 2 words (or final) before committing to live dictation stream
-            guard words.count >= 2 || isFinal else { return }
-            let accepted = onLiveDictationStart?(match.targetBox) ?? false
-            if !accepted {
-                liveDictationDeclined = true
-                return
-            }
-            isLiveDictating = true
-            liveDictatedWords = []
-            liveDictationPrefixTyped = false
+            // Never type casual open-mic chatter ("type of thing").
+            guard let match, capturedViaWakeWord || capturedViaManualTrigger || match.targetBox != nil,
+                  isFinal || match.body.contains(where: \.isWhitespace) else { return }
+            AppState.shared.lastHeardPreview = ""
+            let id = UUID()
+            let accepted = onDictationStart?(id, .live(targetBox: match.targetBox)) == true
+            liveDictation = LiveDictationCapture(id: accepted ? id : nil, targetBox: match.targetBox)
+            guard accepted else { return }
             AppState.shared.phase = .acting
             StatusPillController.shared.syncNow(appState: AppState.shared)
         }
 
-        // Hold back the final word while still mid-speech so revisions never corrupt text —
-        // UNLESS Earlybird-29M already locked the final word with >= 92% probability (−90 ms live typing!).
         let earlybirdFinalConfident: Bool
         if usingEarlybird, let lastW = latestEarlybirdUpdate?.words.last {
             earlybirdFinalConfident = (lastW.confidence >= 0.96 && lastW.text.count >= 3)
         } else {
             earlybirdFinalConfident = false
         }
-        let commitLimit = (isFinal || earlybirdFinalConfident) ? words.count : max(0, words.count - 1)
-        let diff = Self.liveDictationSuffixWords(committed: liveDictatedWords, updated: words, commitLimit: commitLimit)
-        guard !diff.newWords.isEmpty else { return }
-
-        let chunk = (liveDictationPrefixTyped ? " " : "") + diff.newWords.joined(separator: " ")
-        liveDictatedWords = diff.nextCommitted
-        liveDictationPrefixTyped = true
-        onLiveDictationDelta?(chunk)
+        guard let update = liveDictation?.update(match, includeLast: isFinal || earlybirdFinalConfident) else { return }
+        switch update {
+        case .none: break
+        case .append(let id, let chunk): onDictationDelta?(id, chunk)
+        case .cancel(let id): onDictationCancel?(id)
+        }
     }
 
     private func activateCommandCapture(
@@ -2997,6 +3003,7 @@ public final class WakeAndSTTManager {
         isCommandActive = true
         // Never let passive open-session capture cancel an in-flight Parakeet/OpenAI/Earlybird refinement!
         if viaWakeWord || manualTrigger || asSteering {
+            cancelSmartDictation(id: smartDictationID)
             cloudRefineTask?.cancel()
             cloudRefineTask = nil
             activeCloudRefineID = UUID()
@@ -3010,10 +3017,7 @@ public final class WakeAndSTTManager {
         hasFiredPerceptionWarmup = false
         hasSentEndAudioFlush = false
         resetSmartTurnPauseState(clearAudio: false)
-        isLiveDictating = false
-        liveDictationDeclined = false
-        liveDictatedWords = []
-        liveDictationPrefixTyped = false
+        resetLiveDictationCapture()
         liveScrolledStepCount = 0
         isLiveScrollingPure = false
         baselineTextBeforeCapture = baseline
@@ -3050,7 +3054,7 @@ public final class WakeAndSTTManager {
 
         // Show the status orb INSTANTLY (0ms delay) on explicit "Jarvis" wake or manual trigger,
         // while keeping passive open-session capture silent so side chatter with friends NEVER flashes the pill!
-        if !asSteering && (viaWakeWord || manualTrigger) {
+        if !asSteering && !isLiveDictating && (viaWakeWord || manualTrigger) {
             if viaWakeWord { AppState.shared.dismissReply() }
             AppState.shared.phase = .listening
             StatusPillController.shared.syncNow(appState: AppState.shared)
@@ -3070,16 +3074,14 @@ public final class WakeAndSTTManager {
         }
     }
 
-    private func dispatchFinalText(_ text: String, openSession: Bool, pttMode: PushToTalkMode?) {
-        if pttMode == .smartDictation {
+    private func dispatchFinalText(_ text: String, openSession: Bool, smartID: UUID?) {
+        if let smartID {
+            guard smartID == smartDictationID else { return }
             let cleaned = SmartDictationCleaner.clean(text)
-            if !JarvisOrchestrator.shared.hasRunningTask {
-                AppState.shared.phase = .sleeping
-                AppState.shared.liveStatusText = ""
-            }
-            guard !cleaned.isEmpty else { return }
-            AppState.shared.appendLog("STT (Smart Dictation): \(cleaned)")
-            self.onSmartDictationReady?(cleaned)
+            resetPhaseToSleepingIfIdle()
+            smartDictationID = nil
+            if !cleaned.isEmpty { onDictationDelta?(smartID, cleaned) }
+            onDictationEnd?(smartID)
         } else {
             self.onCommandReady?(text, openSession)
         }
@@ -3169,16 +3171,35 @@ public final class WakeAndSTTManager {
         resetSmartTurnPauseState(clearAudio: true)
         isCommandActive = false
         let steering = isSteeringCapture
-        let wasLiveDictating = isLiveDictating
         let wasPureLiveScroll = isLiveScrollingPure && liveScrolledStepCount > 0
         let wasPTT = capturedViaPushToTalk
         let wasManual = capturedViaManualTrigger
-        let activePTTMode: PushToTalkMode? = wasPTT ? pttModeAtCapture : nil
+        let wasSmart = isCapturingSmartDictation
+        let smartID = wasSmart ? smartDictationID : nil
         capturedViaPushToTalk = false
         let fromOpenSession = !capturedViaWakeWord && !wasManual && !wasPTT && AppState.shared.isSessionAwake
         isSteeringCapture = false
         let cmd = latestCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
         latestCommandText = ""
+
+        // Flush even when the recognizer only emitted a partial (including one-word
+        // dictation). Seal the producer *before* resetting STT, without cancelling
+        // the independently draining consumer or building a command context.
+        if !steering && !wasSmart {
+            processLiveDictationPartial(cmd, isFinal: true)
+        }
+        if isLiveDictating || (wasSmart && smartID == nil) {
+            requestBox.markCommandCommitted()
+            if let id = liveDictation?.id { onDictationEnd?(id) }
+            liveDictation = nil
+            if !JarvisOrchestrator.shared.hasRunningTask {
+                AppState.shared.phase = .sleeping
+                AppState.shared.liveStatusText = ""
+            }
+            if AppState.shared.isSessionAwake { resetOpenSessionIdleTimer() }
+            resetSessionSafely()
+            return
+        }
 
         // Capture PCM & Earlybird state BEFORE resetting recognition session!
         // Grab audio whenever post-VAD STT refinement, Hybrid Earlybird fallback, Gemini Decision 2 triage,
@@ -3190,7 +3211,7 @@ public final class WakeAndSTTManager {
         let needsGeminiAudio = fromOpenSession && AppState.shared.hasGeminiDecisionKey
         let speakerReady = SpeakerVerifierController.shared.isReadyForVerification
         let allowEarlybirdEmptyPTT = usedEarlybird && wasPTT
-        let pcmSnapshot = (!wasLiveDictating && (!cmd.isEmpty || allowEarlybirdEmptyPTT) && (AppState.shared.sttMode != .appleLocal || needsGeminiAudio || speakerReady))
+        let pcmSnapshot = ((!cmd.isEmpty || allowEarlybirdEmptyPTT) && (AppState.shared.sttMode != .appleLocal || needsGeminiAudio || speakerReady))
             ? requestBox.snapshotCommandAudio()
             : []
         requestBox.markCommandCommitted()
@@ -3225,32 +3246,8 @@ public final class WakeAndSTTManager {
             return
         }
 
-        // If live streaming dictation handled this utterance, flush the final held word and finish ($0, 0ms LLM!)
-        if wasLiveDictating {
-            if let match = Self.parseLiveDictation(from: cmd) {
-                let words = match.body.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                let diff = Self.liveDictationSuffixWords(committed: liveDictatedWords, updated: words, commitLimit: words.count)
-                if !diff.newWords.isEmpty {
-                    let chunk = (liveDictationPrefixTyped ? " " : "") + diff.newWords.joined(separator: " ")
-                    liveDictatedWords = diff.nextCommitted
-                    onLiveDictationDelta?(chunk)
-                }
-            }
-            onLiveDictationEnd?()
-            isLiveDictating = false
-            liveDictatedWords = []
-            if !JarvisOrchestrator.shared.hasRunningTask {
-                AppState.shared.phase = .sleeping
-            }
-            AppState.shared.appendLog("Live dictated ($0): \(cmd)")
-            if AppState.shared.isSessionAwake {
-                resetOpenSessionIdleTimer()
-            }
-            resetSessionSafely()
-            return
-        }
-
         guard !cmd.isEmpty || allowEarlybirdEmptyPTT else {
+            cancelSmartDictation(id: smartID)
             // NEVER overwrite `.thinking`/`.acting`/`.confirming` of a running task when an idle/empty capture expires!
             if !steering && AppState.shared.phase == .listening && !JarvisOrchestrator.shared.hasRunningTask {
                 AppState.shared.phase = .sleeping
@@ -3261,7 +3258,7 @@ public final class WakeAndSTTManager {
         }
 
         // Instant 0ms dormant sleep ("sleep", "go to sleep", "stop listening", "go dormant") — never waits on STT or LLM!
-        if !steering && Self.isDirectSleepCommand(cmd, wakeWord: AppState.shared.wakeWord) {
+        if !steering && !wasSmart && Self.isDirectSleepCommand(cmd, wakeWord: AppState.shared.wakeWord) {
             lastLiveScrollDirection = nil
             lastLiveScrollAt = 0
             onSleepListening?()
@@ -3398,7 +3395,7 @@ public final class WakeAndSTTManager {
             isCommittingCommand = true
             sessionGeneration += 1
             EarlybirdLocalSTT.shared.suppressUpdatesForCurrentGeneration()
-            if !isTentativeOpenNoise && !hasFiredPerceptionWarmup {
+            if !wasSmart && !isTentativeOpenNoise && !hasFiredPerceptionWarmup {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
@@ -3465,6 +3462,7 @@ public final class WakeAndSTTManager {
                     }
                     : nil
                 defer {
+                    self.cancelSmartDictation(id: smartID)
                     speculativeCloudTask?.cancel()
                     speculativeParakeetTask?.cancel()
                     speakerVerifyTask?.cancel()
@@ -3505,12 +3503,12 @@ public final class WakeAndSTTManager {
                     self.resetPhaseToSleepingIfIdle()
                     return
                 }
-                if !self.hasFiredPerceptionWarmup && !resolvedCmd.isEmpty {
+                if !wasSmart && !self.hasFiredPerceptionWarmup && !resolvedCmd.isEmpty {
                     self.hasFiredPerceptionWarmup = true
                     self.onPerceptionWarmup?(resolvedCmd)
                 }
 
-                if minConf >= 0.98 && Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
+                if !wasSmart && minConf >= 0.98 && Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
                     if self.activeCloudRefineID == refineID { self.isCommittingCommand = false }
                     self.onSleepListening?()
                     return
@@ -3597,10 +3595,12 @@ public final class WakeAndSTTManager {
                     // Prefer the full Parakeet/Cloud transcript (keeping only the >35% clipping guard)
                     // instead of span-splicing over confident-but-wrong Earlybird 4-bit words.
                     let chosen = Self.selectBestRefinedTranscript(apple: resolvedCmd, refined: r.text)
-                    if chosen.usedRefined {
-                        AppState.shared.appendLog("STT (Earlybird \(confPct)% -> \(r.label) \(r.latencyMs)ms): \(chosen.text)")
-                    } else {
-                        AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — \(r.label) clipped '\(r.text)'): \(chosen.text)")
+                    if !wasSmart {
+                        if chosen.usedRefined {
+                            AppState.shared.appendLog("STT (Earlybird \(confPct)% -> \(r.label) \(r.latencyMs)ms): \(chosen.text)")
+                        } else {
+                            AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — \(r.label) clipped '\(r.text)'): \(chosen.text)")
+                        }
                     }
                     guard !chosen.text.isEmpty else {
                         self.isCommittingCommand = false
@@ -3616,13 +3616,13 @@ public final class WakeAndSTTManager {
                     }
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     self.isCommittingCommand = false
-                    if Self.isDirectSleepCommand(chosen.text, wakeWord: wakeWord) {
+                    if !wasSmart && Self.isDirectSleepCommand(chosen.text, wakeWord: wakeWord) {
                         self.onSleepListening?()
                         return
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(chosen.text, openSession: fromOpenSession, pttMode: activePTTMode)
+                    self.dispatchFinalText(chosen.text, openSession: fromOpenSession, smartID: smartID)
                 } else {
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     let resolvedWordCount = resolvedCmd.split(whereSeparator: { $0.isWhitespace }).count
@@ -3647,18 +3647,20 @@ public final class WakeAndSTTManager {
                     }
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     self.isCommittingCommand = false
-                    if Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
+                    if !wasSmart && Self.isDirectSleepCommand(resolvedCmd, wakeWord: wakeWord) {
                         self.onSleepListening?()
                         return
                     }
-                    if let silence = confirmedEmptySilence {
-                        AppState.shared.appendLog("STT (\(silence.label) empty — kept Earlybird whisper \(confPct)%): \(resolvedCmd)")
-                    } else {
-                        AppState.shared.appendLog("STT (Earlybird \(confPct)% · 0ms): \(resolvedCmd)")
+                    if !wasSmart {
+                        if let silence = confirmedEmptySilence {
+                            AppState.shared.appendLog("STT (\(silence.label) empty — kept Earlybird whisper \(confPct)%): \(resolvedCmd)")
+                        } else {
+                            AppState.shared.appendLog("STT (Earlybird \(confPct)% · 0ms): \(resolvedCmd)")
+                        }
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, pttMode: activePTTMode)
+                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, smartID: smartID)
                 }
             }
         } else if let backend = activeRefinementBackend(forLocalTranscript: cmd), !pcmSnapshot.isEmpty {
@@ -3675,7 +3677,7 @@ public final class WakeAndSTTManager {
             // Overlap Turn-1 perception (AX + CDP + Screenshot) IN PARALLEL with Parakeet / OpenAI STT!
             isCommittingCommand = true
             sessionGeneration += 1
-            if !hasFiredPerceptionWarmup {
+            if !wasSmart && !hasFiredPerceptionWarmup {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
@@ -3689,6 +3691,7 @@ public final class WakeAndSTTManager {
             cloudRefineTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer {
+                    self.cancelSmartDictation(id: smartID)
                     speakerVerifyTask?.cancel()
                     if self.activeCloudRefineID == refineID {
                         self.cloudRefineTask = nil
@@ -3744,10 +3747,12 @@ public final class WakeAndSTTManager {
                 case .text(let rText, let latencyMs) where !rText.isEmpty:
                     let chosen = Self.selectBestRefinedTranscript(apple: cmd, refined: rText)
                     finalCmd = chosen.text
-                    if chosen.usedRefined {
-                        AppState.shared.appendLog("STT (\(backendLabel) \(latencyMs)ms): \(finalCmd)")
-                    } else {
-                        AppState.shared.appendLog("STT (kept Apple — \(backendLabel) clipped '\(rText)'): \(finalCmd)")
+                    if !wasSmart {
+                        if chosen.usedRefined {
+                            AppState.shared.appendLog("STT (\(backendLabel) \(latencyMs)ms): \(finalCmd)")
+                        } else {
+                            AppState.shared.appendLog("STT (kept Apple — \(backendLabel) clipped '\(rText)'): \(finalCmd)")
+                        }
                     }
                 case .text(_, let latencyMs), .emptySilence(let latencyMs):
                     self.isCommittingCommand = false
@@ -3756,7 +3761,7 @@ public final class WakeAndSTTManager {
                     return
                 case .unavailable:
                     finalCmd = cmd
-                    AppState.shared.appendLog("STT (Apple fallback): \(finalCmd)")
+                    if !wasSmart { AppState.shared.appendLog("STT (Apple fallback): \(finalCmd)") }
                 }
                 if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalCmd, wakeWord: wakeWord)) {
                     if self.activeCloudRefineID == refineID {
@@ -3769,7 +3774,7 @@ public final class WakeAndSTTManager {
                 self.isCommittingCommand = false
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, pttMode: activePTTMode)
+                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, smartID: smartID)
             }
         } else if let verifyTask = speakerVerifyTask {
             isCommittingCommand = true
@@ -3784,6 +3789,7 @@ public final class WakeAndSTTManager {
             cloudRefineTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer {
+                    self.cancelSmartDictation(id: smartID)
                     verifyTask.cancel()
                     if self.activeCloudRefineID == refineID {
                         self.cloudRefineTask = nil
@@ -3799,16 +3805,16 @@ public final class WakeAndSTTManager {
                 }
                 guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                 self.isCommittingCommand = false
-                AppState.shared.appendLog("STT (cmd): \(cmd)")
+                if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd)") }
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                self.dispatchFinalText(cmd, openSession: fromOpenSession, pttMode: activePTTMode)
+                self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)
             }
         } else {
-            AppState.shared.appendLog("STT (cmd): \(cmd)")
+            if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd)") }
             lastCommittedWAVData = wavForDecision
             adaptSpeakerIfEligible()
-            self.dispatchFinalText(cmd, openSession: fromOpenSession, pttMode: activePTTMode)
+            self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)
         }
 
         if !usingModernAnalyzer && !usedEarlybird {

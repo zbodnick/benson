@@ -321,9 +321,7 @@ public final class JarvisOrchestrator {
     /// Timestamp of the last completed LLM response (used for TTL-aware pruning of expired cached screenshots).
     private var lastLLMCallAt: Date?
 
-    /// Option 1: Live streaming dictation serial chain ("type in the chat what's up guys" types live AS you speak).
-    private var liveDictationChain: Task<Void, Never>?
-    private var isLiveDictationActive: Bool = false
+    private let dictation = DictationSession()
 
     /// Serial chain for instant 0ms live voice scrolling ("scroll down ... more ... more ... up").
     private var liveScrollChain: Task<Void, Never>?
@@ -420,156 +418,82 @@ public final class JarvisOrchestrator {
         }
     }
 
-    // MARK: - Option 1: Live Streaming Dictation Fast-Path ($0, types words live AS you speak!)
+    // MARK: - Live and push-to-talk dictation
 
-    /// Validate safety and (if a target input box like "chat" or "search" was named) focus it immediately
-    /// while the user is still speaking the rest of their message.
-    public func startLiveDictation(targetBox: String?) -> Bool {
-        if InputInjector.shared.isSecureInputActive() { return false }
+    private static func allowedDictationApp() -> NSRunningApplication? {
+        guard !InputInjector.shared.isSecureInputActive(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              let name = app.localizedName, !name.isEmpty,
+              let bundle = app.bundleIdentifier, !bundle.isEmpty,
+              !liveDictationBlockedApps.contains(name.lowercased()),
+              !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundle) else { return nil }
         let state = AppState.shared
-        let privacyOn = state.enablePrivacyShield
-        let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontName = frontApp?.localizedName ?? ""
-        let frontBundle = frontApp?.bundleIdentifier ?? ""
+        let excluded = state.enablePrivacyShield ? state.excludedAppNameSet() : []
+        guard !PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bundle, userExcludedApps: excluded) else { return nil }
+        return app
+    }
 
-        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle) { return false }
-        if privacyOn && PrivacyAppPolicy.isPrivacyBlocked(appName: frontName, bundleID: frontBundle, userExcludedApps: excludedApps) {
-            return false
-        }
-        if Self.liveDictationBlockedApps.contains(frontName.lowercased()) {
-            return false
-        }
-
+    public func startDictation(id: UUID, mode: DictationMode) -> Bool {
+        dictation.cancel()
         cancelSpeculativeDraft()
-        isLiveDictationActive = true
+        cancelWarmPerception()
+        let revision = InputInjector.shared.userInputRevision
+        guard activeTask == nil, let app = Self.allowedDictationApp() else {
+            AppState.shared.showReply("Dictation unavailable here. Focus an editable field and try again.", autoHideAfter: 3.5)
+            return false
+        }
+        let pid = app.processIdentifier
+        let privacyOn = AppState.shared.enablePrivacyShield
+        let excluded = privacyOn ? AppState.shared.excludedAppNameSet() : []
+        let interrupted: @Sendable () -> Bool = {
+            Task.isCancelled || InputInjector.shared.userInputRevision != revision
+        }
 
-        let bgMode = state.backgroundModeEnabled
-        liveDictationChain = Task { @MainActor in
-            guard let box = targetBox, !box.isEmpty else { return }
-            let axHit = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.findBestTextField(matching: box, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            }.value
-            guard self.isLiveDictationActive, !Task.isCancelled else { return }
-            if let axHit {
-                guard !StatusPillController.shared.overlapsActiveConfirmation(axHit.center) else {
-                    self.isLiveDictationActive = false
-                    return
-                }
-                let tok = InputInjector.shared.beginAgentActing()
-                defer { InputInjector.shared.endAgentActing(token: tok) }
-                ScreenVisionEngine.shared.invalidateBufferedFrame()
-                await self.withOverlayDodge(for: axHit.center) {
-                    _ = await self.performClickRespectingBackgroundMode(
-                        at: axHit.center,
-                        clickCount: 1,
-                        rightButton: false,
-                        privacyShieldEnabled: privacyOn,
-                        excludedAppNames: excludedApps
-                    )
-                }
-                AppState.shared.moveAgentCursor(to: axHit.center, clicked: true)
+        dictation.start(id: id, interrupted: interrupted) {
+            await DictationTarget.bind(
+                mode: mode, pid: pid, privacyOn: privacyOn, excluded: excluded, interrupted: interrupted
+            )
+        } insert: { target, text -> (TextEditReceipt, Int)? in
+            guard Self.allowedDictationApp()?.processIdentifier == target.pid else { return nil }
+            let token = InputInjector.shared.beginAgentActing()
+            defer { InputInjector.shared.endAgentActing(token: token) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            guard let receipt = await DictationTarget.insert(text, in: target, interrupted: interrupted) else { return nil }
+            return (receipt, text.count)
+        } validateLast: { edit in
+            await DictationTarget.validate(edit.0)
+        } complete: { edits in
+            guard let edits else {
+                AppState.shared.showReply("Dictation stopped. Check the intended field before continuing.", autoHideAfter: 3.5)
                 return
             }
-            let cursorPt = InputInjector.shared.currentMouseLocation()
-            if let ocrHit = try? await ScreenVisionEngine.shared.findTextOnScreen(
-                box,
-                nearPoint: cursorPt,
-                privacyShieldEnabled: privacyOn,
-                excludedAppNames: excludedApps
-            ) {
-                guard self.isLiveDictationActive, !Task.isCancelled else { return }
-                guard !StatusPillController.shared.overlapsActiveConfirmation(ocrHit.center) else {
-                    self.isLiveDictationActive = false
-                    return
-                }
-                let liveHit = await self.withOverlayDodge(for: ocrHit.center) {
-                    await Self.hitTestElementOffMain(at: ocrHit.center)
-                }
-                if let liveHit,
-                   (PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: liveHit.bundleID)
-                    || (privacyOn && PrivacyAppPolicy.isPrivacyBlocked(appName: liveHit.appName, bundleID: liveHit.bundleID, userExcludedApps: excludedApps))) {
-                    self.isLiveDictationActive = false
-                    return
-                }
-                let tok = InputInjector.shared.beginAgentActing()
-                defer { InputInjector.shared.endAgentActing(token: tok) }
-                ScreenVisionEngine.shared.invalidateBufferedFrame()
-                await self.withOverlayDodge(for: ocrHit.center) {
-                    _ = await self.performClickRespectingBackgroundMode(
-                        at: ocrHit.center,
-                        clickCount: 1,
-                        rightButton: false,
-                        privacyShieldEnabled: privacyOn,
-                        excludedAppNames: excludedApps
-                    )
-                }
-                AppState.shared.moveAgentCursor(to: ocrHit.center, clicked: true)
-            } else if !bgMode {
-                AppState.shared.appendLog("Live dictation: typing into current focus ('\(box)' not found)")
+            guard let target = edits.last?.0.target else { return }
+            let journal = ActionJournal.shared
+            journal.beginTask(
+                command: mode == .smart ? "Smart Dictation" : "Live Dictation",
+                priorFrontmostBundleID: target.bundleID, priorFrontmostName: target.appName
+            )
+            for (receipt, count) in edits {
+                journal.recordEdit(receipt, charCount: count, replacement: false)
             }
+            if let summary = journal.finishTask() {
+                AppState.shared.showUndoChip(summary: summary, durationSeconds: 4.0)
+            }
+            SoundCuePlayer.shared.play(.done)
         }
         return true
     }
 
-    public func appendLiveDictationDelta(_ delta: String) {
-        guard isLiveDictationActive, !delta.isEmpty else { return }
-        let prev = liveDictationChain
-        liveDictationChain = Task { @MainActor in
-            await prev?.value
-            guard self.isLiveDictationActive, !Task.isCancelled, !InputInjector.shared.isSecureInputActive() else { return }
-            let tok = InputInjector.shared.beginAgentActing()
-            defer { InputInjector.shared.endAgentActing(token: tok) }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            await Task.detached(priority: .high) {
-                InputInjector.shared.typeText(delta)
-            }.value
-        }
+    public func appendDictationDelta(_ delta: String, id: UUID) {
+        dictation.append(delta, id: id)
     }
 
-    public func finishLiveDictation() {
-        guard isLiveDictationActive else { return }
-        isLiveDictationActive = false
-        let prev = liveDictationChain
-        liveDictationChain = nil
-        Task { @MainActor in
-            await prev?.value
-            SoundCuePlayer.shared.play(.done)
-        }
+    public func finishDictation(id: UUID) {
+        dictation.finish(id: id)
     }
 
-    /// C8: Push-to-Talk Smart Dictation handler — cleans fillers & self-corrections and types directly into the active field ($0).
-    public func handleSmartDictation(_ cleanedText: String) {
-        let text = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        if InputInjector.shared.isSecureInputActive() {
-            AppState.shared.showReply("Password field active — type it manually.", autoHideAfter: 3.5)
-            return
-        }
-        let state = AppState.shared
-        let privacyOn = state.enablePrivacyShield
-        let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontName = frontApp?.localizedName ?? ""
-        let frontBundle = frontApp?.bundleIdentifier ?? ""
-        if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle) { return }
-        if privacyOn && PrivacyAppPolicy.isPrivacyBlocked(appName: frontName, bundleID: frontBundle, userExcludedApps: excludedApps) {
-            return
-        }
-        ActionJournal.shared.beginTask(command: "Smart Dictation", priorFrontmostBundleID: frontBundle, priorFrontmostName: frontName)
-        ActionJournal.shared.record(.typedText(charCount: text.count, bundleID: frontBundle.isEmpty ? nil : frontBundle))
-        Task { @MainActor in
-            let tok = InputInjector.shared.beginAgentActing()
-            defer { InputInjector.shared.endAgentActing(token: tok) }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            await Task.detached(priority: .high) {
-                InputInjector.shared.typeText(text)
-            }.value
-            if let undoSum = ActionJournal.shared.finishTask() {
-                AppState.shared.showUndoChip(summary: undoSum, durationSeconds: 4.0)
-            }
-            SoundCuePlayer.shared.play(.done)
-        }
+    public func cancelDictation(id: UUID?) {
+        dictation.cancel(id: id)
     }
 
     /// C11b: Trigger Multi-Step Rewind for the last completed task (invoked via voice or the 4s `↩ Undo` chip).
@@ -1403,6 +1327,7 @@ public final class JarvisOrchestrator {
     }
 
     public func clearSession(showConfirmation: Bool = true) {
+        WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelWarmPerception()
         cancelActiveWork()
         LocalWatcherManager.shared.cancelAll(silent: true)
@@ -1442,14 +1367,12 @@ public final class JarvisOrchestrator {
 
     public func emergencyStop(reason: String = "Stopped.") {
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
+        WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
         cancelWarmPerception()
-        liveDictationChain?.cancel()
-        liveDictationChain = nil
         liveScrollChain?.cancel()
         liveScrollChain = nil
         liveScrollToken = nil
-        isLiveDictationActive = false
         cancelActiveWork()
         DarianTTSPlayer.shared.stop()
         steeringQueue.removeAll()
@@ -1480,12 +1403,9 @@ public final class JarvisOrchestrator {
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
         cancelWarmPerception()
-        liveDictationChain?.cancel()
-        liveDictationChain = nil
         liveScrollChain?.cancel()
         liveScrollChain = nil
         liveScrollToken = nil
-        isLiveDictationActive = false
         cancelActiveWork()
         DarianTTSPlayer.shared.stop()
         steeringQueue.removeAll()
@@ -1526,9 +1446,7 @@ public final class JarvisOrchestrator {
                 await runner.cancelAndStop()
             }
         }
-        liveDictationChain?.cancel()
-        liveDictationChain = nil
-        isLiveDictationActive = false
+        dictation.cancel()
         InputInjector.shared.setAgentActing(false)
     }
 
