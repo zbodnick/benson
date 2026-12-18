@@ -24,17 +24,17 @@ private struct PrewarmedPerception: Sendable {
 
 private struct WarmPerception: Sendable {
     let request: PredictionRequest
-    let task: Task<PrewarmedPerception?, Never>
-    let readiness: PredictionReadiness
+    let ax: PreparedRead<DesktopContextSnapshot>
+    let combined: PreparedRead<PrewarmedPerception>
 
-    func result() async -> PrewarmedPerception? {
-        guard await readiness.wait(until: request.deadline) else { return nil }
-        return await task.value
+    func cancel() {
+        ax.task.cancel()
+        combined.task.cancel()
     }
 }
 
 private enum PredictionMetric: String {
-    case prepared, shared, expired, cancelled, rejected, contextOnly, reused, promoted
+    case prepared, shared, reframed, expired, cancelled, rejected, contextOnly, reused, promoted
 
     private static let log = Logger(subsystem: "com.kenveroworks.benson", category: "prediction")
 
@@ -183,15 +183,18 @@ final class SpeculativeStreamBridge: @unchecked Sendable {
     }
 
     func promote(to handler: @escaping @Sendable (ActionStep) -> Void) {
-        let flushed: [ActionStep] = state.withLock { s in
-            guard !s.cancelled else { return [] }
-            s.handler = handler
-            let items = s.buffered
-            s.buffered.removeAll()
-            return items
-        }
-        for step in flushed {
-            handler(step)
+        // More steps can arrive while focus is checked or while the handler is
+        // draining the queue. Do not let a live step overtake a buffered one.
+        while true {
+            let flushed: [ActionStep] = state.withLock { s in
+                guard !s.cancelled else { return [] }
+                if s.buffered.isEmpty { s.handler = handler }
+                let items = s.buffered
+                s.buffered.removeAll()
+                return items
+            }
+            if flushed.isEmpty { return }
+            for step in flushed { handler(step) }
         }
     }
 
@@ -762,7 +765,7 @@ public final class JarvisOrchestrator {
                 self.recordJevUsage(inputTokens: triage.inputTokens)
                 guard !triage.wantsSleep, !triage.isLikelySideChatter else { return nil }
             }
-            guard !Task.isCancelled, let warm = await preparation.task.value else { return nil }
+            guard !Task.isCancelled, let warm = await preparation.combined.task.value else { return nil }
             let selectedText = await selectionTask
             guard await self.validate(warm, for: request.image) == .full else { return nil }
             let memorySnippet = JarvisMemoryStore.shared.loadPromptSnippet()
@@ -868,19 +871,26 @@ public final class JarvisOrchestrator {
 
     /// Recheck after suspension. A valid hit only probes AX identity; no second tree walk.
     private func validate(_ warm: PrewarmedPerception, for image: PredictionImage) async -> PredictionRequest.Reuse {
-        guard !Task.isCancelled, matchesCurrentContext(warm.request),
-              AccessibilityEngine.shared.isCurrent(warm.desktop),
-              let stamp = warm.desktop.focusStamp else { return .miss }
+        await validate(warm.request, desktop: warm.desktop, hasFrame: warm.frame != nil, for: image)
+    }
+
+    private func validate(
+        _ request: PredictionRequest, desktop: DesktopContextSnapshot,
+        hasFrame: Bool = false, for image: PredictionImage? = nil
+    ) async -> PredictionRequest.Reuse {
+        guard !Task.isCancelled, matchesCurrentContext(request),
+              AccessibilityEngine.shared.isCurrent(desktop),
+              let stamp = desktop.focusStamp else { return .miss }
         let focused = await Task.detached(priority: .high) { stamp.isCurrent() }.value
         guard !Task.isCancelled else { return .miss }
-        if image.cursor != InputInjector.shared.currentMouseLocation()
+        if let image, image.cursor != InputInjector.shared.currentMouseLocation()
             || image.preferWindow != AppState.shared.preferActiveWindowCrop {
             return .miss
         }
-        return warm.request.reuse(
+        return request.reuse(
             current: predictionContext(), ringHash: ScreenVisionEngine.shared.currentRingHash(), now: .now,
-            generationCurrent: AccessibilityEngine.shared.isCurrent(warm.desktop), focusCurrent: focused,
-            hasFrame: warm.frame != nil, requested: image
+            generationCurrent: AccessibilityEngine.shared.isCurrent(desktop), focusCurrent: focused,
+            hasFrame: hasFrame, requested: image ?? request.image
         )
     }
 
@@ -943,7 +953,7 @@ public final class JarvisOrchestrator {
                 hasRetinaCrop: retinaCenter != nil,
                 isWindowCrop: preferWindowCrop
             )
-        let request = PredictionRequest(
+        let proposed = PredictionRequest(
             started: .now, context: context,
             image: PredictionImage(
                 preferWindow: preferWindowCrop, cursor: cursorPt, retinaCenter: retinaCenter,
@@ -951,20 +961,40 @@ public final class JarvisOrchestrator {
             ),
             ringHash: ScreenVisionEngine.shared.currentRingHash()
         )
-        if let warm = warmPerception, warm.request.canShare(with: request) {
-            PredictionMetric.shared.record(warm.request)
-            return warm
+        let request: PredictionRequest
+        let ax: PreparedRead<DesktopContextSnapshot>
+        let share = warmPerception?.request.canShare(with: proposed) ?? .miss
+        if let warm = warmPerception, share != .miss {
+            if share == .full {
+                PredictionMetric.shared.record(warm.request)
+                return warm
+            }
+            // Speech changed the image request. Join the same AX walk without
+            // allowing the old crop or old command to reach the new prompt.
+            cancelSpeculativeDraft()
+            predictionExpiry?.cancel()
+            warm.combined.task.cancel()
+            request = warm.request.reframed(proposed.image)
+            ax = warm.ax
+            PredictionMetric.reframed.record(request)
+        } else {
+            cancelWarmPerception()
+            request = proposed
+            ax = PreparedRead {
+                guard self.matchesCurrentContext(request) else { return nil }
+                let desktop = await Self.captureAXOffMain(
+                    maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled
+                )
+                guard !Task.isCancelled, desktop.pid == context.pid, desktop.bundleID == context.bundleID,
+                      desktop.focusStamp != nil, AccessibilityEngine.shared.isCurrent(desktop) else { return nil }
+                return desktop
+            }
         }
-        cancelWarmPerception()
-        let readiness = PredictionReadiness()
-        let task = Task<PrewarmedPerception?, Never> {
-            defer { readiness.finish() }
-            guard !Task.isCancelled else { return nil }
+        let combined = PreparedRead<PrewarmedPerception> {
             let needsWinHint = preferWindowCrop || retinaCenter != nil || isMultiMonitor || (enableCDP && isBrowserFront)
             let winHint = needsWinHint ? await Self.focusedWindowHintOffMain(for: frontPID) : nil
             guard !Task.isCancelled, self.matchesCurrentContext(request), !needsWinHint || winHint != nil else { return nil }
 
-            async let desktopTask = Self.captureAXOffMain(maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled)
             async let cdpTask = Self.fetchCDPIfEnabled(enableCDP, port: cdpPort, frontmostAppName: frontName, preferredWindowTitle: winHint?.title)
             async let frameTask: CapturedFrame? = {
                 await Self.captureFrameIfNeeded(
@@ -983,9 +1013,7 @@ public final class JarvisOrchestrator {
                 )
             }()
 
-            let desktop = await desktopTask
-            guard !Task.isCancelled, desktop.pid == context.pid, desktop.bundleID == context.bundleID,
-                  desktop.focusStamp != nil, AccessibilityEngine.shared.isCurrent(desktop) else { return nil }
+            guard let desktop = await ax.task.value, !Task.isCancelled else { return nil }
             if let winHint, winHint.title != desktop.windowTitle || winHint.frame != desktop.windowFrame {
                 return nil
             }
@@ -1047,7 +1075,7 @@ public final class JarvisOrchestrator {
                 request: request, desktop: desktop, cdpInfo: cdpInfo, frame: frame, imageBase64: imageBase64
             )
         }
-        let warm = WarmPerception(request: request, task: task, readiness: readiness)
+        let warm = WarmPerception(request: request, ax: ax, combined: combined)
         warmPerception = warm
         predictionExpiry = Task { [weak self] in
             try? await Task.sleep(until: request.deadline, clock: .continuous)
@@ -1062,7 +1090,7 @@ public final class JarvisOrchestrator {
         predictionExpiry?.cancel()
         predictionExpiry = nil
         cancelSpeculativeDraft()
-        warmPerception?.task.cancel()
+        warmPerception?.cancel()
         warmPerception = nil
     }
 
@@ -1493,7 +1521,7 @@ public final class JarvisOrchestrator {
 
         func cancelDraftIfUnused() {
             matchingDraft?.cancel()
-            preparation?.task.cancel()
+            preparation?.cancel()
         }
 
         // ── Tier 0: Zero-LLM Instant Local Fast-Path (<35 ms, $0) ──
@@ -1983,27 +2011,35 @@ public final class JarvisOrchestrator {
                         preferWindow: effectivePreferWindowCrop, cursor: cursorPt, retinaCenter: retinaCenter,
                         maxWidth: shotMaxWidth, wantsVision: preVision, nonVisual: pureNonVisual
                     )
-                    if let preparation, matchesCurrentContext(preparation.request),
-                       let warm = await preparation.result() {
-                        let reuse = await validate(warm, for: image)
-                        if reuse != .miss {
-                            warmDesktop = warm.desktop
-                            warmContext = warm
-                            if reuse == .full { warmImage = warm }
-                            (reuse == .full ? PredictionMetric.reused : .contextOnly).record(warm.request)
-                        } else {
-                            PredictionMetric.rejected.record(warm.request)
+                    if let preparation, matchesCurrentContext(preparation.request) {
+                        let request = preparation.request
+                        // Don't wait for an incompatible JPEG when the only useful
+                        // work is AX. A failed window hint needn't discard AX either.
+                        if (enableCDP || request.image.covers(image)),
+                           let warm = await preparation.combined.result(until: request.deadline) {
+                            let reuse = await validate(warm, for: image)
+                            if reuse != .miss {
+                                warmDesktop = warm.desktop
+                                warmContext = warm
+                                if reuse == .full { warmImage = warm }
+                            }
+                        } else if let desktop = await preparation.ax.result(until: request.deadline),
+                                  await validate(request, desktop: desktop) != .miss {
+                            warmDesktop = desktop
                         }
-                    } else {
-                        preparation?.task.cancel()
+                        if warmDesktop != nil {
+                            (warmImage != nil ? PredictionMetric.reused : .contextOnly).record(request)
+                        } else {
+                            PredictionMetric.rejected.record(request)
+                        }
                     }
+                    preparation?.cancel()
                     // A Tier 0 miss may have spent time in OCR or a decision model.
                     // Never let its handoff revive a rejected warm snapshot by PID.
                     if preparation == nil, let reused = tier0ReusedDesktop,
                        let tier0Context, tier0Context.pid == reused.pid, tier0Context.bundleID == reused.bundleID {
                         let request = PredictionRequest(started: start, context: tier0Context, image: image, ringHash: tier0Hash)
-                        let candidate = PrewarmedPerception(request: request, desktop: reused, cdpInfo: nil, frame: nil, imageBase64: nil)
-                        if await validate(candidate, for: image) != .miss { warmDesktop = reused }
+                        if await validate(request, desktop: reused) != .miss { warmDesktop = reused }
                     }
                     tier0ReusedDesktop = nil
                     guard isTaskStillCurrent(taskID) else { return }
@@ -3963,10 +3999,10 @@ public final class JarvisOrchestrator {
                     if let preparation,
                        preparation.request.context.pid == frontPID,
                        matchesCurrentContext(preparation.request),
-                       let warm = await preparation.result(),
-                       await validate(warm, for: preparation.request.image) != .miss {
-                        reusedWarmSnap = warm.desktop
-                        PredictionMetric.contextOnly.record(warm.request)
+                       let desktop = await preparation.ax.result(until: preparation.request.deadline),
+                       await validate(preparation.request, desktop: desktop) != .miss {
+                        reusedWarmSnap = desktop
+                        PredictionMetric.contextOnly.record(preparation.request)
                     }
                     let snap: DesktopContextSnapshot
                     if let reusedWarmSnap {

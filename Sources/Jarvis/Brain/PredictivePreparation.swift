@@ -59,11 +59,17 @@ struct PredictionRequest: Sendable {
         started <= now && now < deadline && context == current && self.ringHash == ringHash
     }
 
-    func canShare(with next: Self) -> Bool {
-        matches(next.context, ringHash: next.ringHash, now: next.started) && image.covers(next.image)
+    enum Reuse: Equatable { case miss, contextOnly, full }
+
+    /// Coalescing joins in-flight reads only. Always validate again before use.
+    func canShare(with next: Self) -> Reuse {
+        guard matches(next.context, ringHash: next.ringHash, now: next.started) else { return .miss }
+        return image.covers(next.image) ? .full : .contextOnly
     }
 
-    enum Reuse: Equatable { case miss, contextOnly, full }
+    func reframed(_ newImage: PredictionImage) -> Self {
+        Self(started: started, context: context, image: newImage, ringHash: ringHash)
+    }
 
     func reuse(
         current: PredictionContext?, ringHash: UInt64, now: ContinuousClock.Instant,
@@ -78,6 +84,28 @@ struct PredictionRequest: Sendable {
             return .contextOnly
         }
         return .full
+    }
+}
+
+/// Tier 0 can consume just the AX read without waiting for CDP, JPEG encoding
+/// or triage. A replacement crop can join the same read without extending its TTL.
+struct PreparedRead<Value: Sendable>: Sendable {
+    let task: Task<Value?, Never>
+    private let readiness: PredictionReadiness
+
+    init(_ operation: @escaping @MainActor @Sendable () async -> Value?) {
+        let signal = PredictionReadiness()
+        readiness = signal
+        task = Task { @MainActor in
+            defer { signal.finish() }
+            guard !Task.isCancelled else { return nil }
+            return await operation()
+        }
+    }
+
+    func result(until deadline: ContinuousClock.Instant) async -> Value? {
+        guard await readiness.wait(until: deadline) else { return nil }
+        return await task.value
     }
 }
 

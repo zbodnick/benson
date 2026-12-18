@@ -71,7 +71,7 @@ final class PredictivePreparationTests: XCTestCase {
         XCTAssertTrue(request.matches(context, ringHash: 81, now: start + .milliseconds(1399)))
         XCTAssertFalse(request.matches(context, ringHash: 81, now: start + .milliseconds(1400)))
         let late = PredictionRequest(started: request.deadline, context: context, image: image, ringHash: 81)
-        XCTAssertFalse(request.canShare(with: late))
+        XCTAssertEqual(request.canShare(with: late), .miss)
     }
 
     func testSpeechRewriteCanSharePerceptionWithoutPromotingPlan() {
@@ -81,8 +81,33 @@ final class PredictivePreparationTests: XCTestCase {
         var smaller = image
         smaller.maxWidth -= 100
         let next = PredictionRequest(started: start + .milliseconds(20), context: context, image: smaller, ringHash: 81)
-        XCTAssertTrue(request.canShare(with: next))
+        XCTAssertEqual(request.canShare(with: next), .full)
         XCTAssertEqual(reuse(smaller), .full)
+    }
+
+    @MainActor
+    func testNewCropAndCancelledDraftShareOneReadWithoutExtendingLifetime() async {
+        var wider = image
+        wider.maxWidth *= 2
+        let next = PredictionRequest(started: start + .milliseconds(200), context: context, image: wider, ringHash: 81)
+        XCTAssertEqual(request.canShare(with: next), .contextOnly)
+        let updated = request.reframed(wider)
+        XCTAssertEqual(updated.deadline, request.deadline)
+        XCTAssertEqual(updated.image, wider)
+
+        var walks = 0
+        let ax = PreparedRead<Int> {
+            walks += 1
+            return walks
+        }
+        let draft = Task { await ax.task.value }
+        draft.cancel()
+        let first = await ax.result(until: .now + .seconds(30))
+        let second = await ax.result(until: .now + .seconds(30))
+        XCTAssertEqual(first, 1)
+        XCTAssertEqual(second, 1)
+        XCTAssertEqual(walks, 1)
+        XCTAssertFalse(ax.task.isCancelled)
     }
 
     func testImageMismatchRetainsOnlyValidatedReadOnlyContext() {
@@ -130,14 +155,27 @@ final class PredictivePreparationTests: XCTestCase {
 
     func testPromotionReleasesOnlyBufferedAndSubsequentActions() {
         let bridge = SpeculativeStreamBridge()
-        let received = expectation(description: "No UI: only a test callback receives actions")
-        received.expectedFulfillmentCount = 2
-        bridge.onStep(ActionStep(op: "click"))
-        bridge.promote { _ in received.fulfill() }
-        bridge.onStep(ActionStep(op: "scroll"))
+        let first = expectation(description: "First buffered")
+        let second = expectation(description: "Second buffered")
+        let third = expectation(description: "Received during promotion")
+        let fourth = expectation(description: "Live after promotion")
+        bridge.onStep(ActionStep(op: "first"))
+        bridge.onStep(ActionStep(op: "second"))
+        bridge.promote { step in
+            switch step.op {
+            case "first":
+                first.fulfill()
+                bridge.onStep(ActionStep(op: "third"))
+            case "second": second.fulfill()
+            case "third": third.fulfill()
+            case "fourth": fourth.fulfill()
+            default: XCTFail("Unexpected step")
+            }
+        }
+        bridge.onStep(ActionStep(op: "fourth"))
         bridge.cancel()
         bridge.onStep(ActionStep(op: "click"))
-        wait(for: [received], timeout: 0)
+        wait(for: [first, second, third, fourth], timeout: 0, enforceOrder: true)
     }
     #endif
 }
