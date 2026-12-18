@@ -15,25 +15,34 @@ private struct DecisionTriageOutcome: Sendable {
 }
 
 private struct PrewarmedPerception: Sendable {
-    let capturedAt: Date
-    let frontPID: pid_t
-    let preferWindowCrop: Bool
-    let privacyEnabled: Bool
-    let retinaCropCenter: CGPoint?
-    let maxWidth: Int
-    let ringHash: UInt64
+    let request: PredictionRequest
     let desktop: DesktopContextSnapshot
     let cdpInfo: String?
     let frame: CapturedFrame?
+    let imageBase64: String?
 }
 
-private struct WarmPerceptionMeta: Sendable {
-    let startedAt: Date
-    let frontPID: pid_t
-    let preferWindowCrop: Bool
-    let privacyEnabled: Bool
-    let retinaCropCenter: CGPoint?
-    let maxWidth: Int
+private struct WarmPerception: Sendable {
+    let request: PredictionRequest
+    let task: Task<PrewarmedPerception?, Never>
+    let readiness: PredictionReadiness
+
+    func result() async -> PrewarmedPerception? {
+        guard await readiness.wait(until: request.deadline) else { return nil }
+        return await task.value
+    }
+}
+
+private enum PredictionMetric: String {
+    case prepared, shared, expired, cancelled, rejected, contextOnly, reused, promoted
+
+    private static let log = Logger(subsystem: "com.kenveroworks.benson", category: "prediction")
+
+    func record(_ request: PredictionRequest) {
+        let elapsed = request.started.duration(to: .now).components
+        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        Self.log.debug("prediction=\(self.rawValue, privacy: .public) elapsed_ms=\(ms, privacy: .public)")
+    }
 }
 
 private struct ResolvedSafetyTarget: Sendable {
@@ -154,7 +163,7 @@ private final class LiveSayStreamGate: @unchecked Sendable {
 
 /// Thread-safe SSE action bridge for speculative Turn-1 drafts: buffers streamed actions while speculative
 /// (executing ZERO UI actions) and flushes/forwards live into `LiveStreamBatchRunner` the instant promoted!
-private final class SpeculativeStreamBridge: @unchecked Sendable {
+final class SpeculativeStreamBridge: @unchecked Sendable {
     private struct State {
         var buffered: [ActionStep] = []
         var handler: (@Sendable (ActionStep) -> Void)?
@@ -262,7 +271,10 @@ public final class JarvisOrchestrator {
     private var activeWaitTask: Task<Void, Never>?
     private var steeringTriageTask: Task<Void, Never>?
     private var steeringQueue: [String] = []
-    private var sessionMessages: [ConversationMessage] = []
+    private var sessionRevision: UInt64 = 0
+    private var sessionMessages: [ConversationMessage] = [] {
+        didSet { sessionRevision &+= 1 }
+    }
     /// Persists across turns for the entire session (cleared ONLY by `clearSession()`), defeating sleeper injections.
     private var sessionWebTainted: Bool = false
     /// Trusted public hostnames explicitly named by the user or returned by `web_search` in this session.
@@ -288,12 +300,28 @@ public final class JarvisOrchestrator {
 
     /// Perception bundle prepared by a speculative draft before streaming begins (allows promoted live streaming!).
     private struct SpeculativePerceptionBundle: Sendable {
-        let desktop: DesktopContextSnapshot
-        let frame: CapturedFrame?
-        let imageBase64: String?
-        let cdpInfo: String?
+        let warm: PrewarmedPerception
         let turnText: String
-        let triageConfirmed: Bool
+        let selectedText: String?
+        let memorySnippet: String?
+    }
+
+    /// Provider and conversation inputs are specific to the draft, never a
+    /// reason to throw away an otherwise valid read-only desktop capture.
+    private struct DraftPolicy: Equatable, Sendable {
+        let sessionRevision: UInt64
+        let webTainted: Bool
+        let provider: String
+        let apiKey: String
+        let baseURL: String?
+        let models: [String]
+        let effort: ReasoningEffortLevel
+        let maxShots: Int
+        let wakeWord: String
+        let jevKey: String?
+        let defaultBrowser: String
+        let fastMode: Bool
+        let webSocket: Bool
     }
 
     /// Skydive-style Draft-and-Cancel speculative Turn-1 LLM request fired at ~240 ms acoustic pause.
@@ -305,20 +333,29 @@ public final class JarvisOrchestrator {
     }
 
     private struct ActiveSpeculativeDraft {
-        let normalizedCmd: String
-        let fromOpenSession: Bool
+        let command: DraftCommand
+        let policy: DraftPolicy
+        let request: PredictionRequest
         let bridge: SpeculativeStreamBridge
+        let readiness: PredictionReadiness
         let perceptionTask: Task<SpeculativePerceptionBundle?, Never>
         let llmTask: Task<SpeculativeDraftOutcome?, Never>
+
+        func cancel() {
+            bridge.cancel()
+            perceptionTask.cancel()
+            llmTask.cancel()
+            readiness.finish()
+            PredictionMetric.cancelled.record(request)
+        }
     }
 
     private var speculativeDraft: ActiveSpeculativeDraft?
 
     /// Zero-cost Turn-1 perception bundle (AX + CDP + ScreenVision) pre-captured during brief speech pauses
     /// or IN PARALLEL with Parakeet/OpenAI STT refinement so Turn 1 starts streaming the LLM in ~0 ms!
-    private var warmPerceptionTask: Task<PrewarmedPerception?, Never>?
-    private var warmPerceptionMeta: WarmPerceptionMeta?
-    private var lastWarmPerceptionStart: CFAbsoluteTime = 0
+    private var warmPerception: WarmPerception?
+    private var predictionExpiry: Task<Void, Never>?
     /// Timestamp of the last completed LLM response (used for TTL-aware pruning of expired cached screenshots).
     private var lastLLMCallAt: Date?
 
@@ -659,42 +696,47 @@ public final class JarvisOrchestrator {
         hasPendingPreOpen || (fromOpenSession && hasGeminiDecisionKey)
     }
 
+    private func draftPolicy(route: ProviderRoute, fromOpenSession: Bool) -> DraftPolicy {
+        let state = AppState.shared
+        return DraftPolicy(
+            sessionRevision: sessionRevision, webTainted: sessionWebTainted,
+            provider: route.label, apiKey: route.apiKey, baseURL: route.customBaseURL,
+            models: [route.fastModel, route.visionModel, route.deepModel],
+            effort: state.reasoningEffort, maxShots: state.screenshotHistoryTurns,
+            wakeWord: state.wakeWord, jevKey: fromOpenSession ? KeychainStore.load(.jev) : nil,
+            defaultBrowser: SystemToolsEngine.preferredBrowserName(),
+            fastMode: state.useOpenAIFastMode, webSocket: state.useOpenAIWebSocket
+        )
+    }
+
+    private func draftPolicyIsCurrent(_ policy: DraftPolicy, fromOpenSession: Bool) -> Bool {
+        guard let route = resolveProviderRoute(),
+              !fromOpenSession || KeychainStore.load(.geminiDecision) == nil else { return false }
+        return policy == draftPolicy(route: route, fromOpenSession: fromOpenSession)
+    }
+
     public func startSpeculativeDraft(_ draftCommand: String, fromOpenSession: Bool) {
-        guard activeTask == nil else { return }
-        guard liveScrollChain == nil, (CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt) >= 0.75 else { return }
-        let trimmed = draftCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let command = DraftCommand(draftCommand, fromOpenSession: fromOpenSession)
+        let trimmed = command.text
+        if speculativeDraft?.command != command { cancelSpeculativeDraft() }
         guard !trimmed.isEmpty,
               !Self.looksLikeFastPathCandidate(trimmed),
               !Self.shouldReadClipboardContext(for: trimmed),
               Self.parseSystemAudioEarRequest(from: trimmed) == nil else { return }
-        let state = AppState.shared
-        let hasPendingPreOpen = lastSpeculativePreOpen.map { Date().timeIntervalSince($0.timestamp) < 12.0 } ?? false
-        if Self.shouldSkipSpeculativeDraft(
-            hasPendingPreOpen: hasPendingPreOpen,
-            fromOpenSession: fromOpenSession,
-            hasGeminiDecisionKey: state.hasGeminiDecisionKey
-        ) {
-            return
-        }
-        guard let route = resolveProviderRoute() else { return }
-
-        let norm = WakeAndSTTManager.normalizeForTimerComparison(trimmed)
-        if speculativeDraft?.normalizedCmd == norm { return }
+        let pendingOpen = lastSpeculativePreOpen.map { Date().timeIntervalSince($0.timestamp) < 12 } ?? false
+        guard !Self.shouldSkipSpeculativeDraft(
+            hasPendingPreOpen: pendingOpen, fromOpenSession: fromOpenSession,
+            hasGeminiDecisionKey: AppState.shared.hasGeminiDecisionKey
+        ), let route = resolveProviderRoute(), let preparation = preparePerception(trimmed) else { return }
+        let request = preparation.request
+        let context = request.context
+        let wantsSelection = Self.shouldReadSelectionContext(for: trimmed)
+        // Finder selection uses AppleScript. Leave that to the committed pipeline.
+        guard !wantsSelection || context.appName.lowercased() != "finder" else { return }
+        let policy = draftPolicy(route: route, fromOpenSession: fromOpenSession)
+        if speculativeDraft?.policy == policy { return }
         cancelSpeculativeDraft()
 
-        let enableCDP = state.enableBrowserCDP
-        let cdpPort = state.cdpPort
-        let preferWindowCrop = state.preferActiveWindowCrop
-        let privacyEnabled = state.enablePrivacyShield
-        let excludedApps = privacyEnabled ? state.excludedAppNameSet() : Set<String>()
-        let defaultBrowser = SystemToolsEngine.preferredBrowserName()
-        let cursorPt = InputInjector.shared.currentMouseLocation()
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontName = frontApp?.localizedName ?? "Desktop"
-        let frontPID = frontApp?.processIdentifier ?? 0
-        let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
-        let pureNonVisual = Self.isPureNonVisualCommand(trimmed)
-        let useVision = !pureNonVisual && (appIsVisual || shouldStartWithVision(command: trimmed) || Self.looksLikeCursorThisCommand(trimmed))
         let forceDeep = shouldStartWithDeep(command: trimmed)
         let rawMessagesSnapshot = sessionMessages
         let messagesSnapshot: [ConversationMessage] = {
@@ -705,58 +747,228 @@ public final class JarvisOrchestrator {
             }
             return rawMessagesSnapshot
         }()
-        let maxShots = state.screenshotHistoryTurns
-        let effort = state.reasoningEffort
-        let shellAllowed = state.enableShellAndAppleScript
-        let bgMode = state.backgroundModeEnabled
+        let bridge = SpeculativeStreamBridge()
+        let readiness = PredictionReadiness()
+
+        // Only the command-specific tasks are cancelled when speech resumes.
+        // Never retain selection, prompt, triage or model output in warm work.
+        let perceptionTask = Task<SpeculativePerceptionBundle?, Never> {
+            guard !Task.isCancelled, self.matchesCurrentContext(request) else { return nil }
+            async let selectionTask: String? = wantsSelection ? Self.predictedSelection(context) : nil
+            if let key = policy.jevKey {
+                guard let triage = await JevClient.shared.classifyVoiceUtterance(
+                    trimmed, wakeWord: policy.wakeWord, frontmostApp: context.appName, apiKey: key
+                ) else { return nil }
+                self.recordJevUsage(inputTokens: triage.inputTokens)
+                guard !triage.wantsSleep, !triage.isLikelySideChatter else { return nil }
+            }
+            guard !Task.isCancelled, let warm = await preparation.task.value else { return nil }
+            let selectedText = await selectionTask
+            guard await self.validate(warm, for: request.image) == .full else { return nil }
+            let memorySnippet = JarvisMemoryStore.shared.loadPromptSnippet()
+            let turnText = Self.composeTurnText(
+                command: trimmed, preOpenedNote: nil, turn: 1, defaultBrowser: policy.defaultBrowser,
+                desktop: warm.desktop, cdpSummary: warm.cdpInfo, frame: warm.frame,
+                cursorGlobal: request.image.cursor, previousResults: [], liveSteering: [],
+                unchangedStreak: 0, repetitionHint: nil, shellAllowed: context.shellAllowed,
+                backgroundMode: context.backgroundMode, privacyEnabled: context.privacyEnabled,
+                extraUntrustedContext: selectedText.map { ["SELECTED TEXT:\n\($0)"] } ?? [],
+                memorySnippet: memorySnippet
+            )
+            return SpeculativePerceptionBundle(
+                warm: warm, turnText: turnText, selectedText: selectedText, memorySnippet: memorySnippet
+            )
+        }
+
+        let llmTask = Task<SpeculativeDraftOutcome?, Never> {
+            defer { readiness.finish() }
+            guard let perception = await perceptionTask.value, !Task.isCancelled,
+                  self.draftPolicyIsCurrent(policy, fromOpenSession: fromOpenSession),
+                  self.matchesCurrentContext(request) else { return nil }
+            let frame = perception.warm.frame
+            var draftMessages = messagesSnapshot
+            draftMessages.append(ConversationMessage(
+                role: .user,
+                text: perception.turnText,
+                imageJPEG: nil,
+                imageBase64: perception.warm.imageBase64,
+                imageWidth: frame.map { Int($0.encodedSize.width) },
+                imageHeight: frame.map { Int($0.encodedSize.height) }
+            ))
+            draftMessages = Self.pruneAndCompact(messages: draftMessages, maxScreenshots: policy.maxShots)
+
+            let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
+            let modelID = route.modelID(for: tier)
+            let payload = LLMRequestPayload(
+                systemPrompt: JarvisPrompts.systemPrompt,
+                messages: draftMessages,
+                tier: tier,
+                modelID: modelID,
+                apiKey: route.apiKey,
+                customBaseURL: route.customBaseURL,
+                reasoningEffort: policy.effort
+            )
+
+            guard let llmResult = try? await route.client.executePlanStreaming(payload, onActionReady: { step in
+                bridge.onStep(step)
+                if !fromOpenSession || policy.jevKey != nil { readiness.finish() }
+            }), !Task.isCancelled else {
+                bridge.cancel()
+                return nil
+            }
+            return SpeculativeDraftOutcome(
+                llmResult: llmResult,
+                perception: perception,
+                usedRouteLabel: route.label,
+                usedModelID: modelID
+            )
+        }
+        speculativeDraft = ActiveSpeculativeDraft(
+            command: command, policy: policy, request: request, bridge: bridge, readiness: readiness,
+            perceptionTask: perceptionTask, llmTask: llmTask
+        )
+    }
+
+    public func cancelSpeculativeDraft() {
+        speculativeDraft?.cancel()
+        speculativeDraft = nil
+    }
+
+    private nonisolated static func predictedSelection(_ context: PredictionContext) async -> String? {
+        await Task.detached(priority: .high) {
+            AccessibilityEngine.shared.readSelectedTextIfSafe(
+                excludedAppNames: context.excludedApps, privacyShieldEnabled: context.privacyEnabled
+            )
+        }.value
+    }
+
+    private func predictionContext() -> PredictionContext? {
+        guard !InputInjector.shared.isSecureInputActive(),
+              let front = NSWorkspace.shared.frontmostApplication,
+              let name = front.localizedName, let bundle = front.bundleIdentifier,
+              !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundle) else { return nil }
+        let state = AppState.shared
+        let privacy = state.enablePrivacyShield
+        let excluded = privacy ? state.excludedAppNameSet() : Set<String>()
+        if privacy && PrivacyAppPolicy.isPrivacyBlocked(appName: name, bundleID: bundle, userExcludedApps: excluded) {
+            return nil
+        }
+        return PredictionContext(
+            pid: front.processIdentifier, bundleID: bundle, appName: name,
+            privacyEnabled: privacy, excludedApps: excluded,
+            cdpPort: state.enableBrowserCDP ? state.cdpPort : nil,
+            shellAllowed: state.enableShellAndAppleScript, backgroundMode: state.backgroundModeEnabled,
+            requireVoiceConfirmation: state.requireVoiceConfirmation, screens: NSScreen.screens.map(\.frame)
+        )
+    }
+
+    private func matchesCurrentContext(_ request: PredictionRequest) -> Bool {
+        request.matches(predictionContext(), ringHash: ScreenVisionEngine.shared.currentRingHash(), now: .now)
+    }
+
+    /// Recheck after suspension. A valid hit only probes AX identity; no second tree walk.
+    private func validate(_ warm: PrewarmedPerception, for image: PredictionImage) async -> PredictionRequest.Reuse {
+        guard !Task.isCancelled, matchesCurrentContext(warm.request),
+              AccessibilityEngine.shared.isCurrent(warm.desktop),
+              let stamp = warm.desktop.focusStamp else { return .miss }
+        let focused = await Task.detached(priority: .high) { stamp.isCurrent() }.value
+        guard !Task.isCancelled else { return .miss }
+        if image.cursor != InputInjector.shared.currentMouseLocation()
+            || image.preferWindow != AppState.shared.preferActiveWindowCrop {
+            return .miss
+        }
+        return warm.request.reuse(
+            current: predictionContext(), ringHash: ScreenVisionEngine.shared.currentRingHash(), now: .now,
+            generationCurrent: AccessibilityEngine.shared.isCurrent(warm.desktop), focusCurrent: focused,
+            hasFrame: warm.frame != nil, requested: image
+        )
+    }
+
+    private func promotablePerception(_ draft: ActiveSpeculativeDraft) async -> PrewarmedPerception? {
+        let request = draft.request
+        let fromOpenSession = draft.command.fromOpenSession
+        guard matchesCurrentContext(request), draftPolicyIsCurrent(draft.policy, fromOpenSession: fromOpenSession)
+        else { return nil }
+
+        // Keep the bridge closed until the first step (or non-streaming response)
+        // is ready. A window change during network latency must veto that step.
+        guard await draft.readiness.wait(until: request.deadline), matchesCurrentContext(request),
+              let perception = await draft.perceptionTask.value else { return nil }
+        if Self.shouldReadSelectionContext(for: draft.command.text) {
+            let current = await Self.predictedSelection(request.context)
+            guard current == perception.selectedText else { return nil }
+        }
+        guard await validate(perception.warm, for: request.image) == .full,
+              draftPolicyIsCurrent(draft.policy, fromOpenSession: fromOpenSession),
+              JarvisMemoryStore.shared.loadPromptSnippet() == perception.memorySnippet,
+              steeringQueue.isEmpty else { return nil }
+        return perception.warm
+    }
+
+    public func warmTurn1Perception(partialCommand: String = "") {
+        _ = preparePerception(partialCommand)
+    }
+
+    /// Share a single AX generation, CDP read and masked, annotated JPEG across
+    /// the pause warmup, the slightly later draft and the final transcription.
+    private func preparePerception(_ partialCommand: String) -> WarmPerception? {
+        guard activeTask == nil, liveScrollChain == nil,
+              CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt >= 0.75,
+              let context = predictionContext() else { return nil }
+        let frontName = context.appName
+        let frontPID = context.pid
+        let privacyEnabled = context.privacyEnabled
+        let excludedApps = context.excludedApps
+        let enableCDP = context.cdpPort != nil
+        let cdpPort = context.cdpPort ?? 0
+        let preferWindowCrop = AppState.shared.preferActiveWindowCrop
+        let cursorPt = InputInjector.shared.currentMouseLocation()
+        let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
+        let trimmedPartial = partialCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pureNonVisual = !trimmedPartial.isEmpty && Self.isPureNonVisualCommand(trimmedPartial)
+        let wantsVision = !pureNonVisual && (appIsVisual
+            || (!trimmedPartial.isEmpty && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))))
+        let retinaCenter: CGPoint? = (!preferWindowCrop && !trimmedPartial.isEmpty && Self.looksLikeCursorThisCommand(trimmedPartial))
+            ? cursorPt
+            : nil
+        let axCap = wantsVision ? 64 : 90
         let isMultiMonitor = NSScreen.screens.count > 1
         let isBrowserFront = Self.browserAppNames.contains(frontName.lowercased())
-        let retinaCenter: CGPoint? = (!preferWindowCrop && Self.looksLikeCursorThisCommand(trimmed)) ? cursorPt : nil
-        let shotMaxWidth = Self.recommendedScreenshotMaxWidth(
-            command: trimmed,
-            frontmostAppName: frontName,
-            isRetryOrRecovery: false,
-            hasRetinaCrop: retinaCenter != nil,
-            isWindowCrop: preferWindowCrop
+        let shotMaxWidth = trimmedPartial.isEmpty
+            ? 1280
+            : Self.recommendedScreenshotMaxWidth(
+                command: trimmedPartial,
+                frontmostAppName: frontName,
+                isRetryOrRecovery: false,
+                hasRetinaCrop: retinaCenter != nil,
+                isWindowCrop: preferWindowCrop
+            )
+        let request = PredictionRequest(
+            started: .now, context: context,
+            image: PredictionImage(
+                preferWindow: preferWindowCrop, cursor: cursorPt, retinaCenter: retinaCenter,
+                maxWidth: shotMaxWidth, wantsVision: wantsVision, nonVisual: pureNonVisual
+            ),
+            ringHash: ScreenVisionEngine.shared.currentRingHash()
         )
-        let wantsSelection = Self.shouldReadSelectionContext(for: trimmed)
-        let isFinderFront = frontName.lowercased() == "finder"
-
-        let wakeWord = state.wakeWord
-        let jevKey = fromOpenSession ? KeychainStore.load(.jev) : nil
-        let bridge = SpeculativeStreamBridge()
-
-        // Stage 1: Overlap Jev Decision Triage with off-MainActor AX + CDP + ScreenVision + Selection capture in parallel!
-        let perceptionTask = Task<SpeculativePerceptionBundle?, Never> { [weak self] in
-            let axCap = useVision ? 64 : 90
+        if let warm = warmPerception, warm.request.canShare(with: request) {
+            PredictionMetric.shared.record(warm.request)
+            return warm
+        }
+        cancelWarmPerception()
+        let readiness = PredictionReadiness()
+        let task = Task<PrewarmedPerception?, Never> {
+            defer { readiness.finish() }
+            guard !Task.isCancelled else { return nil }
             let needsWinHint = preferWindowCrop || retinaCenter != nil || isMultiMonitor || (enableCDP && isBrowserFront)
             let winHint = needsWinHint ? await Self.focusedWindowHintOffMain(for: frontPID) : nil
-            if Task.isCancelled { return nil }
+            guard !Task.isCancelled, self.matchesCurrentContext(request), !needsWinHint || winHint != nil else { return nil }
 
-            async let jevTriageTask: JevVoiceTriage? = {
-                guard let jevKey else { return nil }
-                return await JevClient.shared.classifyVoiceUtterance(
-                    trimmed,
-                    wakeWord: wakeWord,
-                    frontmostApp: frontName,
-                    apiKey: jevKey
-                )
-            }()
             async let desktopTask = Self.captureAXOffMain(maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled)
             async let cdpTask = Self.fetchCDPIfEnabled(enableCDP, port: cdpPort, frontmostAppName: frontName, preferredWindowTitle: winHint?.title)
-            async let selectionTask: String? = {
-                guard wantsSelection else { return nil }
-                return await Task.detached(priority: .high) {
-                    AccessibilityEngine.shared.readSelectedTextIfSafe(excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled)
-                }.value
-            }()
-            async let finderPathsTask: [String] = {
-                guard wantsSelection && isFinderFront else { return [] }
-                return await SystemToolsEngine.shared.getFinderSelectedPaths()
-            }()
             async let frameTask: CapturedFrame? = {
                 await Self.captureFrameIfNeeded(
-                    useVision,
+                    wantsVision,
                     preferActiveWindow: preferWindowCrop,
                     frontmostPID: frontPID,
                     preferredWindowFrame: winHint?.frame,
@@ -771,20 +983,13 @@ public final class JarvisOrchestrator {
                 )
             }()
 
-            var triageConfirmed = !fromOpenSession
-            if let triage = await jevTriageTask {
-                self?.recordJevUsage(inputTokens: triage.inputTokens)
-                let verdict = triage.wantsSleep ? "sleep" : (triage.isLikelySideChatter ? "side chatter" : "addressed")
-                AppState.shared.appendLog("Jev draft (\(triage.latencyMs)ms, \(triage.inputTokens) tok): \(verdict)")
-                if triage.wantsSleep || triage.isLikelySideChatter { return nil }
-                triageConfirmed = true
-            }
-            if Task.isCancelled { return nil }
-
             let desktop = await desktopTask
+            guard !Task.isCancelled, desktop.pid == context.pid, desktop.bundleID == context.bundleID,
+                  desktop.focusStamp != nil, AccessibilityEngine.shared.isCurrent(desktop) else { return nil }
+            if let winHint, winHint.title != desktop.windowTitle || winHint.frame != desktop.windowFrame {
+                return nil
+            }
             let cdpInfo = await cdpTask
-            let selectedText = await selectionTask
-            let finderPaths = await finderPathsTask
             var frame = await frameTask
             if Task.isCancelled { return nil }
 
@@ -837,241 +1042,28 @@ public final class JarvisOrchestrator {
             let imageBase64 = await Self.encodeBase64OffMain(frame?.jpegData)
             if Task.isCancelled { return nil }
 
-            var extraUntrusted: [String] = []
-            if let selectedText, !selectedText.isEmpty {
-                extraUntrusted.append("SELECTED TEXT:\n\(selectedText)")
-            }
-            if !finderPaths.isEmpty {
-                extraUntrusted.append("FINDER SELECTED FILES:\n" + finderPaths.joined(separator: "\n"))
-            }
-
-            let memorySnippet = JarvisMemoryStore.shared.loadPromptSnippet()
-            let turnText = Self.composeTurnText(
-                command: trimmed,
-                preOpenedNote: nil,
-                turn: 1,
-                defaultBrowser: defaultBrowser,
-                desktop: desktop,
-                cdpSummary: cdpInfo,
-                frame: frame,
-                cursorGlobal: cursorPt,
-                previousResults: [],
-                liveSteering: [],
-                unchangedStreak: 0,
-                repetitionHint: nil,
-                shellAllowed: shellAllowed,
-                backgroundMode: bgMode,
-                privacyEnabled: privacyEnabled,
-                extraUntrustedContext: extraUntrusted,
-                memorySnippet: memorySnippet
-            )
-
-            return SpeculativePerceptionBundle(
-                desktop: desktop,
-                frame: frame,
-                imageBase64: imageBase64,
-                cdpInfo: cdpInfo,
-                turnText: turnText,
-                triageConfirmed: triageConfirmed
-            )
-        }
-
-        // Stage 2: Stream LLM response while buffering actions safely until promoted!
-        let llmTask = Task<SpeculativeDraftOutcome?, Never> {
-            guard let perception = await perceptionTask.value, !Task.isCancelled else {
-                return nil
-            }
-            let frame = perception.frame
-            var draftMessages = messagesSnapshot
-            draftMessages.append(ConversationMessage(
-                role: .user,
-                text: perception.turnText,
-                imageJPEG: nil,
-                imageBase64: perception.imageBase64,
-                imageWidth: frame.map { Int($0.encodedSize.width) },
-                imageHeight: frame.map { Int($0.encodedSize.height) }
-            ))
-            draftMessages = Self.pruneAndCompact(messages: draftMessages, maxScreenshots: maxShots)
-
-            let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
-            let modelID = route.modelID(for: tier)
-            let payload = LLMRequestPayload(
-                systemPrompt: JarvisPrompts.systemPrompt,
-                messages: draftMessages,
-                tier: tier,
-                modelID: modelID,
-                apiKey: route.apiKey,
-                customBaseURL: route.customBaseURL,
-                reasoningEffort: effort
-            )
-
-            guard let llmResult = try? await route.client.executePlanStreaming(payload, onActionReady: { step in
-                bridge.onStep(step)
-            }), !Task.isCancelled else {
-                return nil
-            }
-            return SpeculativeDraftOutcome(
-                llmResult: llmResult,
-                perception: perception,
-                usedRouteLabel: route.label,
-                usedModelID: modelID
-            )
-        }
-        speculativeDraft = ActiveSpeculativeDraft(
-            normalizedCmd: norm,
-            fromOpenSession: fromOpenSession,
-            bridge: bridge,
-            perceptionTask: perceptionTask,
-            llmTask: llmTask
-        )
-    }
-
-    public func cancelSpeculativeDraft() {
-        if let draft = speculativeDraft {
-            draft.bridge.cancel()
-            draft.perceptionTask.cancel()
-            draft.llmTask.cancel()
-            speculativeDraft = nil
-        }
-    }
-
-    /// Pre-captures Turn-1 AX tree, CDP summary, and Privacy-Shielded screenshot in parallel with Parakeet STT
-    /// (or at a 220 ms pause) — $0 LLM cost, shaving ~150–350 ms off every visual/Parakeet command!
-    public func warmTurn1Perception(partialCommand: String = "") {
-        guard activeTask == nil else { return }
-        let now = CFAbsoluteTimeGetCurrent()
-        guard liveScrollChain == nil, (now - lastLiveScrollEndedAt) >= 0.75 else { return }
-        if (now - lastWarmPerceptionStart) < 0.45 { return }
-        lastWarmPerceptionStart = now
-
-        let state = AppState.shared
-        let enableCDP = state.enableBrowserCDP
-        let cdpPort = state.cdpPort
-        let preferWindowCrop = state.preferActiveWindowCrop
-        let privacyEnabled = state.enablePrivacyShield
-        let excludedApps = privacyEnabled ? state.excludedAppNameSet() : Set<String>()
-        let cursorPt = InputInjector.shared.currentMouseLocation()
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontName = frontApp?.localizedName ?? "Desktop"
-        let frontPID = frontApp?.processIdentifier ?? 0
-        let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
-        let trimmedPartial = partialCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pureNonVisual = !trimmedPartial.isEmpty && Self.isPureNonVisualCommand(trimmedPartial)
-        let wantsVision = !pureNonVisual && (appIsVisual
-            || (!trimmedPartial.isEmpty && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))))
-        let retinaCenter: CGPoint? = (!preferWindowCrop && !trimmedPartial.isEmpty && Self.looksLikeCursorThisCommand(trimmedPartial))
-            ? cursorPt
-            : nil
-        let axCap = wantsVision ? 64 : 90
-        let isMultiMonitor = NSScreen.screens.count > 1
-        let isBrowserFront = Self.browserAppNames.contains(frontName.lowercased())
-        let shotMaxWidth = trimmedPartial.isEmpty
-            ? 1280
-            : Self.recommendedScreenshotMaxWidth(
-                command: trimmedPartial,
-                frontmostAppName: frontName,
-                isRetryOrRecovery: false,
-                hasRetinaCrop: retinaCenter != nil,
-                isWindowCrop: preferWindowCrop
-            )
-        let ringHash = ScreenVisionEngine.shared.currentRingHash()
-
-        warmPerceptionTask?.cancel()
-        warmPerceptionMeta = WarmPerceptionMeta(
-            startedAt: Date(),
-            frontPID: frontPID,
-            preferWindowCrop: preferWindowCrop,
-            privacyEnabled: privacyEnabled,
-            retinaCropCenter: retinaCenter,
-            maxWidth: shotMaxWidth
-        )
-        warmPerceptionTask = Task<PrewarmedPerception?, Never> {
-            let needsWinHint = preferWindowCrop || retinaCenter != nil || isMultiMonitor || (enableCDP && isBrowserFront)
-            let winHint = needsWinHint ? await Self.focusedWindowHintOffMain(for: frontPID) : nil
-            if Task.isCancelled { return nil }
-
-            async let desktopTask = Self.captureAXOffMain(maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled)
-            async let cdpTask = Self.fetchCDPIfEnabled(enableCDP, port: cdpPort, frontmostAppName: frontName, preferredWindowTitle: winHint?.title)
-            async let frameTask: CapturedFrame? = {
-                await Self.captureFrameIfNeeded(
-                    wantsVision,
-                    preferActiveWindow: preferWindowCrop,
-                    frontmostPID: frontPID,
-                    preferredWindowFrame: winHint?.frame,
-                    preferredWindowTitle: winHint?.title,
-                    cursorGlobalPoint: cursorPt,
-                    retryClickGlobalPoint: nil,
-                    retinaCropCenter: retinaCenter,
-                    privacyShieldEnabled: privacyEnabled,
-                    excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: [],
-                    maxWidth: shotMaxWidth
-                )
-            }()
-
-            let desktop = await desktopTask
-            let cdpInfo = await cdpTask
-            var frame = await frameTask
-            if Task.isCancelled { return nil }
-            if frame == nil && !pureNonVisual && desktop.isVisuallyOpaque {
-                frame = await Self.captureFrameIfNeeded(
-                    true,
-                    preferActiveWindow: preferWindowCrop,
-                    frontmostPID: desktop.pid,
-                    preferredWindowFrame: desktop.windowFrame,
-                    preferredWindowTitle: desktop.windowTitle,
-                    cursorGlobalPoint: cursorPt,
-                    retryClickGlobalPoint: nil,
-                    retinaCropCenter: retinaCenter,
-                    privacyShieldEnabled: privacyEnabled,
-                    excludedAppNames: excludedApps,
-                    secureFieldGlobalRects: desktop.secureFieldRects,
-                    maxWidth: shotMaxWidth
-                )
-            } else if let existingFrame = frame, privacyEnabled, !desktop.secureFieldRects.isEmpty {
-                if let masked = await Self.applyMasksOffMain(
-                    to: existingFrame,
-                    secureFieldGlobalRects: desktop.secureFieldRects,
-                    retryClickGlobalPoint: nil
-                ) {
-                    frame = masked
-                } else {
-                    frame = await Self.captureFrameIfNeeded(
-                        true,
-                        preferActiveWindow: preferWindowCrop,
-                        frontmostPID: desktop.pid,
-                        preferredWindowFrame: desktop.windowFrame,
-                        preferredWindowTitle: desktop.windowTitle,
-                        cursorGlobalPoint: cursorPt,
-                        retryClickGlobalPoint: nil,
-                        retinaCropCenter: retinaCenter,
-                        privacyShieldEnabled: privacyEnabled,
-                        excludedAppNames: excludedApps,
-                        secureFieldGlobalRects: desktop.secureFieldRects,
-                        maxWidth: shotMaxWidth
-                    )
-                }
-            }
-            guard !Task.isCancelled else { return nil }
+            PredictionMetric.prepared.record(request)
             return PrewarmedPerception(
-                capturedAt: Date(),
-                frontPID: frontPID,
-                preferWindowCrop: preferWindowCrop,
-                privacyEnabled: privacyEnabled,
-                retinaCropCenter: retinaCenter,
-                maxWidth: shotMaxWidth,
-                ringHash: ringHash,
-                desktop: desktop,
-                cdpInfo: cdpInfo,
-                frame: frame
+                request: request, desktop: desktop, cdpInfo: cdpInfo, frame: frame, imageBase64: imageBase64
             )
         }
+        let warm = WarmPerception(request: request, task: task, readiness: readiness)
+        warmPerception = warm
+        predictionExpiry = Task { [weak self] in
+            try? await Task.sleep(until: request.deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            PredictionMetric.expired.record(request)
+            self?.cancelWarmPerception()
+        }
+        return warm
     }
 
     public func cancelWarmPerception() {
-        warmPerceptionTask?.cancel()
-        warmPerceptionTask = nil
-        warmPerceptionMeta = nil
+        predictionExpiry?.cancel()
+        predictionExpiry = nil
+        cancelSpeculativeDraft()
+        warmPerception?.task.cancel()
+        warmPerception = nil
     }
 
     /// Skydive-style mid-speech pre-launch: starts opening/focusing the target app or existing browser tab
@@ -1152,15 +1144,14 @@ public final class JarvisOrchestrator {
             ScreenVisionEngine.shared.invalidateBufferedFrame()
         }
         let recentlyScrolled = cancelledLiveScroll || (nowMono - lastLiveScrollEndedAt) < 0.75
-        if recentlyScrolled {
-            cancelSpeculativeDraft()
+        if recentlyScrolled || untrustedOrigin {
             cancelWarmPerception()
         }
 
-        // Keep matching speculative draft alive if the user finalized the exact same words!
-        let norm = WakeAndSTTManager.normalizeForTimerComparison(trimmed)
+        // Changed speech invalidates the plan, not the independent read-only work.
+        let finalCommand = DraftCommand(trimmed, fromOpenSession: fromOpenSession)
         let matchingDraft: ActiveSpeculativeDraft?
-        if !untrustedOrigin, let draft = speculativeDraft, draft.normalizedCmd == norm {
+        if let draft = speculativeDraft, draft.command == finalCommand, matchesCurrentContext(draft.request) {
             matchingDraft = draft
             speculativeDraft = nil
         } else {
@@ -1170,10 +1161,10 @@ public final class JarvisOrchestrator {
 
         // Consume any freshly committed open-session WAV clip & in-flight Turn-1 perception warmup!
         let commandWAV: Data? = (fromOpenSession && !untrustedOrigin) ? WakeAndSTTManager.shared.consumeLatestCommandWAV() : nil
-        let pendingWarmPerception = warmPerceptionTask
-        let pendingWarmMeta = warmPerceptionMeta
-        warmPerceptionTask = nil
-        warmPerceptionMeta = nil
+        let pendingWarmPerception = warmPerception
+        warmPerception = nil
+        predictionExpiry?.cancel()
+        predictionExpiry = nil
 
         cancelActiveWork()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
@@ -1219,8 +1210,7 @@ public final class JarvisOrchestrator {
                 untrustedOrigin: untrustedOrigin,
                 commandWAV: commandWAV,
                 matchingDraft: matchingDraft,
-                warmPerceptionTask: pendingWarmPerception,
-                warmPerceptionMeta: pendingWarmMeta,
+                preparation: pendingWarmPerception,
                 shouldSettleScroll: recentlyScrolled
             )
         }
@@ -1491,8 +1481,7 @@ public final class JarvisOrchestrator {
         untrustedOrigin: Bool = false,
         commandWAV: Data? = nil,
         matchingDraft: ActiveSpeculativeDraft? = nil,
-        warmPerceptionTask: Task<PrewarmedPerception?, Never>? = nil,
-        warmPerceptionMeta: WarmPerceptionMeta? = nil,
+        preparation: WarmPerception? = nil,
         shouldSettleScroll: Bool = false,
         expansionDepth: Int = 0
     ) async {
@@ -1503,26 +1492,23 @@ public final class JarvisOrchestrator {
         activeUserCommand = command
 
         func cancelDraftIfUnused() {
-            if let d = matchingDraft {
-                d.bridge.cancel()
-                d.perceptionTask.cancel()
-                d.llmTask.cancel()
-            }
+            matchingDraft?.cancel()
+            preparation?.task.cancel()
         }
 
         // ── Tier 0: Zero-LLM Instant Local Fast-Path (<35 ms, $0) ──
+        let tier0Context = predictionContext()
+        let tier0Hash = ScreenVisionEngine.shared.currentRingHash()
         let fastPath = await tryLocalFastPath(
             command,
             fromOpenSession: fromOpenSession,
             untrustedOrigin: untrustedOrigin,
             expansionDepth: expansionDepth,
             taskID: taskID,
-            warmPerceptionTask: warmPerceptionTask,
-            warmPerceptionMeta: warmPerceptionMeta
+            preparation: preparation
         )
         if let localReply = fastPath.reply {
             cancelDraftIfUnused()
-            warmPerceptionTask?.cancel()
             guard isTaskStillCurrent(taskID) else { return }
             lastSpeculativePreOpen = nil
             let ms = elapsedMs(since: start, clock: clock)
@@ -1674,6 +1660,18 @@ public final class JarvisOrchestrator {
                 activeUserCommand += "\n" + pendingSteer.joined(separator: "\n")
             }
 
+            var readyDraft: PrewarmedPerception?
+            if turn == 1, let draft = matchingDraft {
+                if preOpenedNote == nil, pendingSteer.isEmpty {
+                    readyDraft = await promotablePerception(draft)
+                }
+                if readyDraft == nil {
+                    PredictionMetric.rejected.record(draft.request)
+                    draft.cancel()
+                }
+                guard isTaskStillCurrent(taskID) else { return }
+            }
+
             let enableCDP = state.enableBrowserCDP
             let cdpPort = state.cdpPort
             let preferWindowCrop = state.preferActiveWindowCrop
@@ -1701,13 +1699,9 @@ public final class JarvisOrchestrator {
 
             var promotedDraftOutcome: SpeculativeDraftOutcome? = nil
             if turn == 1, let draft = matchingDraft {
-                if let perception = await draft.perceptionTask.value {
-                    guard isTaskStillCurrent(taskID) else {
-                        draft.bridge.cancel()
-                        draft.llmTask.cancel()
-                        return
-                    }
-                    let allowDraftStreaming = (!draft.fromOpenSession || perception.triageConfirmed)
+                if let perception = readyDraft {
+                    PredictionMetric.promoted.record(draft.request)
+                    let allowDraftStreaming = !fromOpenSession || draft.policy.jevKey != nil
                     var draftStreamRunner: LiveStreamBatchRunner? = nil
                     if allowDraftStreaming {
                         if fromOpenSession {
@@ -1754,14 +1748,11 @@ public final class JarvisOrchestrator {
                         return
                     }
                     promotedDraftOutcome = outcome
-                } else {
-                    draft.bridge.cancel()
-                    draft.llmTask.cancel()
                 }
             }
 
             if let draft = promotedDraftOutcome {
-                let perception = draft.perception
+                let perception = draft.perception.warm
                 desktop = perception.desktop
                 cdpInfo = perception.cdpInfo
                 frame = perception.frame
@@ -1779,7 +1770,7 @@ public final class JarvisOrchestrator {
                 }
                 sessionMessages.append(ConversationMessage(
                     role: .user,
-                    text: perception.turnText,
+                    text: draft.perception.turnText,
                     imageJPEG: nil,
                     imageBase64: perception.imageBase64,
                     imageWidth: frame.map { Int($0.encodedSize.width) },
@@ -1984,76 +1975,45 @@ public final class JarvisOrchestrator {
                     frontmostApp: frontName
                 )
 
-                // Check warm-perception metadata BEFORE awaiting `warmTask.value` so mismatched warm tasks cancel immediately!
-                let canCheckWarm = (turn == 1 && preOpenedNote == nil && !pureNonVisual && retryMarkerPt == nil)
-                var warmDesktop: DesktopContextSnapshot? = nil
-                var warmCDP: String? = nil
-                var hasWarmAXAndCDP = false
-                var warmFrame: CapturedFrame? = nil
-                var hasWarmFrame = false
-
-                let warmMetaMatches: Bool = {
-                    guard canCheckWarm, let meta = warmPerceptionMeta else { return false }
-                    guard Date().timeIntervalSince(meta.startedAt) < 2.0,
-                          meta.frontPID == frontPID,
-                          meta.preferWindowCrop == effectivePreferWindowCrop,
-                          meta.privacyEnabled == privacyEnabled,
-                          meta.maxWidth >= shotMaxWidth else {
-                        return false
-                    }
-                    switch (meta.retinaCropCenter, retinaCenter) {
-                    case (nil, nil): return true
-                    case let (a?, b?): return hypot(a.x - b.x, a.y - b.y) <= 12
-                    default: return false
-                    }
-                }()
-
-                if warmMetaMatches, let warmTask = warmPerceptionTask, let warm = await warmTask.value {
-                    if Date().timeIntervalSince(warm.capturedAt) < 1.4,
-                       warm.frontPID == frontPID,
-                       warm.privacyEnabled == privacyEnabled {
-                        warmDesktop = warm.desktop
-                        warmCDP = warm.cdpInfo
-                        hasWarmAXAndCDP = true
-
-                        let curHash = ScreenVisionEngine.shared.currentRingHash()
-                        let hashOK = (warm.frame == nil)
-                            || curHash == 0
-                            || warm.ringHash == 0
-                            || (warm.ringHash ^ curHash).nonzeroBitCount <= 2
-                        let retinaMatches: Bool = {
-                            switch (warm.retinaCropCenter, retinaCenter) {
-                            case (nil, nil): return true
-                            case let (a?, b?): return hypot(a.x - b.x, a.y - b.y) <= 12
-                            default: return false
-                            }
-                        }()
-                        let visionOK = !preVision || warm.frame != nil
-                        if warm.preferWindowCrop == effectivePreferWindowCrop,
-                           warm.maxWidth >= shotMaxWidth,
-                           retinaMatches,
-                           visionOK,
-                           hashOK {
-                            warmFrame = warm.frame
-                            hasWarmFrame = true
+                var warmDesktop: DesktopContextSnapshot?
+                var warmContext: PrewarmedPerception?
+                var warmImage: PrewarmedPerception?
+                if turn == 1, preOpenedNote == nil, retryMarkerPt == nil, explicitZoom == nil {
+                    let image = PredictionImage(
+                        preferWindow: effectivePreferWindowCrop, cursor: cursorPt, retinaCenter: retinaCenter,
+                        maxWidth: shotMaxWidth, wantsVision: preVision, nonVisual: pureNonVisual
+                    )
+                    if let preparation, matchesCurrentContext(preparation.request),
+                       let warm = await preparation.result() {
+                        let reuse = await validate(warm, for: image)
+                        if reuse != .miss {
+                            warmDesktop = warm.desktop
+                            warmContext = warm
+                            if reuse == .full { warmImage = warm }
+                            (reuse == .full ? PredictionMetric.reused : .contextOnly).record(warm.request)
+                        } else {
+                            PredictionMetric.rejected.record(warm.request)
                         }
+                    } else {
+                        preparation?.task.cancel()
                     }
-                } else if turn == 1 {
-                    warmPerceptionTask?.cancel()
-                }
-
-                if turn == 1 {
-                    if warmDesktop == nil, let reused = tier0ReusedDesktop, reused.pid == frontPID {
-                        warmDesktop = reused
+                    // A Tier 0 miss may have spent time in OCR or a decision model.
+                    // Never let its handoff revive a rejected warm snapshot by PID.
+                    if preparation == nil, let reused = tier0ReusedDesktop,
+                       let tier0Context, tier0Context.pid == reused.pid, tier0Context.bundleID == reused.bundleID {
+                        let request = PredictionRequest(started: start, context: tier0Context, image: image, ringHash: tier0Hash)
+                        let candidate = PrewarmedPerception(request: request, desktop: reused, cdpInfo: nil, frame: nil, imageBase64: nil)
+                        if await validate(candidate, for: image) != .miss { warmDesktop = reused }
                     }
                     tier0ReusedDesktop = nil
+                    guard isTaskStillCurrent(taskID) else { return }
                 }
 
                 let capturedWarmDesktop = warmDesktop
-                let capturedWarmCDP = warmCDP
-                let capturedHasWarmAXAndCDP = hasWarmAXAndCDP
-                let capturedWarmFrame = warmFrame
-                let capturedHasWarmFrame = hasWarmFrame
+                let capturedWarmCDP = warmContext?.cdpInfo
+                let capturedHasWarmAXAndCDP = warmContext != nil
+                let capturedWarmFrame = warmImage?.frame
+                let capturedHasWarmFrame = capturedWarmFrame != nil
 
                 let needsWinHint = (enableCDP && isBrowserFront && !capturedHasWarmAXAndCDP)
                     || (!skipDuplicateImage && !(capturedHasWarmFrame && explicitZoom == nil) && preVision && (effectivePreferWindowCrop || retinaCenter != nil || isMultiMonitor))
@@ -2151,7 +2111,7 @@ public final class JarvisOrchestrator {
                 let audioTranscript = await audioEarTask
                 var captured = await frameTask
 
-                if !skipDuplicateImage {
+                if !skipDuplicateImage && !capturedHasWarmFrame {
                     // If AX revealed an opaque canvas, capture fresh; if password fields or Set-of-Mark badges exist on an
                     // already-captured frame, apply them directly to the cached redacted CGImage (~5 ms vs ~150 ms double capture!).
                     let somBadges = Self.buildSoMBadges(from: desktop)
@@ -2279,7 +2239,12 @@ public final class JarvisOrchestrator {
                 let memorySnippet = (turn == 1) ? JarvisMemoryStore.shared.loadPromptSnippet() : nil
 
                 // B13: Base64-encode JPEG off @MainActor and drop raw `imageJPEG` once encoded (halves image RAM!)
-                let encodedB64: String? = skipDuplicateImage ? nil : await Self.encodeBase64OffMain(frame?.jpegData)
+                let encodedB64: String?
+                if capturedHasWarmFrame {
+                    encodedB64 = warmImage?.imageBase64
+                } else {
+                    encodedB64 = skipDuplicateImage ? nil : await Self.encodeBase64OffMain(frame?.jpegData)
+                }
                 guard isTaskStillCurrent(taskID) else { return }
 
                 let turnText = Self.composeTurnText(
@@ -3110,8 +3075,7 @@ public final class JarvisOrchestrator {
         untrustedOrigin: Bool = false,
         expansionDepth: Int = 0,
         taskID: UUID? = nil,
-        warmPerceptionTask: Task<PrewarmedPerception?, Never>? = nil,
-        warmPerceptionMeta: WarmPerceptionMeta? = nil
+        preparation: WarmPerception? = nil
     ) async -> (reply: String?, reusedDesktop: DesktopContextSnapshot?) {
         let edgeTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
         let rawLow = raw.lowercased().trimmingCharacters(in: edgeTrim)
@@ -3996,16 +3960,13 @@ public final class JarvisOrchestrator {
 
                     // Reuse valid warm-perception AX snapshot when metadata matches; otherwise capture once and hand back on miss!
                     var reusedWarmSnap: DesktopContextSnapshot? = nil
-                    if let meta = warmPerceptionMeta,
-                       let warmTask = warmPerceptionTask,
-                       Date().timeIntervalSince(meta.startedAt) < 2.0,
-                       meta.frontPID == frontPID,
-                       meta.privacyEnabled == privacyOn,
-                       let warm = await warmTask.value,
-                       Date().timeIntervalSince(warm.capturedAt) < 1.6,
-                       warm.frontPID == frontPID,
-                       warm.privacyEnabled == privacyOn {
+                    if let preparation,
+                       preparation.request.context.pid == frontPID,
+                       matchesCurrentContext(preparation.request),
+                       let warm = await preparation.result(),
+                       await validate(warm, for: preparation.request.image) != .miss {
                         reusedWarmSnap = warm.desktop
+                        PredictionMetric.contextOnly.record(warm.request)
                     }
                     let snap: DesktopContextSnapshot
                     if let reusedWarmSnap {
