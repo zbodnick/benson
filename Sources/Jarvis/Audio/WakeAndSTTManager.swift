@@ -3238,7 +3238,7 @@ public final class WakeAndSTTManager {
             if !JarvisOrchestrator.shared.hasRunningTask && AppState.shared.phase == .listening {
                 AppState.shared.phase = .sleeping
             }
-            AppState.shared.appendLog("Live scrolled ($0): \(cmd)")
+            AppState.shared.appendLog("Live scrolled ($0)")
             if AppState.shared.isSessionAwake {
                 resetOpenSessionIdleTimer()
             }
@@ -3348,7 +3348,7 @@ public final class WakeAndSTTManager {
                           !Task.isCancelled else {
                         return
                     }
-                    AppState.shared.appendLog("STT (steer): \(finalNote)")
+                    AppState.shared.appendLog("STT (steer): \(finalNote.count) characters")
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
                     self.onSteeringNote?(finalNote, fromOpenSession)
@@ -3362,13 +3362,13 @@ public final class WakeAndSTTManager {
                           !Task.isCancelled else {
                         return
                     }
-                    AppState.shared.appendLog("STT (steer): \(cmd)")
+                    AppState.shared.appendLog("STT (steer): \(cmd.count) characters")
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
                     self.onSteeringNote?(cmd, fromOpenSession)
                 }
             } else {
-                AppState.shared.appendLog("STT (steer): \(cmd)")
+                AppState.shared.appendLog("STT (steer): \(cmd.count) characters")
                 lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
                 onSteeringNote?(cmd, fromOpenSession)
@@ -3597,9 +3597,9 @@ public final class WakeAndSTTManager {
                     let chosen = Self.selectBestRefinedTranscript(apple: resolvedCmd, refined: r.text)
                     if !wasSmart {
                         if chosen.usedRefined {
-                            AppState.shared.appendLog("STT (Earlybird \(confPct)% -> \(r.label) \(r.latencyMs)ms): \(chosen.text)")
+                            AppState.shared.appendLog("STT (Earlybird \(confPct)% -> \(r.label) \(r.latencyMs)ms)")
                         } else {
-                            AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — \(r.label) clipped '\(r.text)'): \(chosen.text)")
+                            AppState.shared.appendLog("STT (kept Earlybird \(confPct)% — \(r.label) clipped)")
                         }
                     }
                     guard !chosen.text.isEmpty else {
@@ -3653,9 +3653,9 @@ public final class WakeAndSTTManager {
                     }
                     if !wasSmart {
                         if let silence = confirmedEmptySilence {
-                            AppState.shared.appendLog("STT (\(silence.label) empty — kept Earlybird whisper \(confPct)%): \(resolvedCmd)")
+                            AppState.shared.appendLog("STT (\(silence.label) empty — kept Earlybird whisper \(confPct)%)")
                         } else {
-                            AppState.shared.appendLog("STT (Earlybird \(confPct)% · 0ms): \(resolvedCmd)")
+                            AppState.shared.appendLog("STT (Earlybird \(confPct)% · 0ms)")
                         }
                     }
                     self.lastCommittedWAVData = wavForDecision
@@ -3749,9 +3749,9 @@ public final class WakeAndSTTManager {
                     finalCmd = chosen.text
                     if !wasSmart {
                         if chosen.usedRefined {
-                            AppState.shared.appendLog("STT (\(backendLabel) \(latencyMs)ms): \(finalCmd)")
+                            AppState.shared.appendLog("STT (\(backendLabel) \(latencyMs)ms)")
                         } else {
-                            AppState.shared.appendLog("STT (kept Apple — \(backendLabel) clipped '\(rText)'): \(finalCmd)")
+                            AppState.shared.appendLog("STT (kept Apple — \(backendLabel) clipped)")
                         }
                     }
                 case .text(_, let latencyMs), .emptySilence(let latencyMs):
@@ -3761,7 +3761,7 @@ public final class WakeAndSTTManager {
                     return
                 case .unavailable:
                     finalCmd = cmd
-                    if !wasSmart { AppState.shared.appendLog("STT (Apple fallback): \(finalCmd)") }
+                    if !wasSmart { AppState.shared.appendLog("STT (Apple fallback)") }
                 }
                 if !(await self.awaitSpeakerAcceptance(speakerVerifyTask, finalText: finalCmd, wakeWord: wakeWord)) {
                     if self.activeCloudRefineID == refineID {
@@ -3805,13 +3805,13 @@ public final class WakeAndSTTManager {
                 }
                 guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                 self.isCommittingCommand = false
-                if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd)") }
+                if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd.count) characters") }
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
                 self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)
             }
         } else {
-            if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd)") }
+            if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd.count) characters") }
             lastCommittedWAVData = wavForDecision
             adaptSpeakerIfEligible()
             self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)

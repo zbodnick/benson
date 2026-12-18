@@ -1194,7 +1194,7 @@ public final class JarvisOrchestrator {
             AppState.shared.phase = .thinking
             StatusPillController.shared.syncNow(appState: AppState.shared)
         }
-        AppState.shared.appendLog("User: \(trimmed)")
+        AppState.shared.appendLog("Command received (\(trimmed.count) characters)")
 
         // Ensure hardware kill-switch tap is active if Accessibility was granted after launch
         if AccessibilityEngine.shared.isTrusted(prompt: false) {
@@ -1323,7 +1323,7 @@ public final class JarvisOrchestrator {
         AppState.shared.flashSteeringNoted()
         StatusPillController.shared.syncNow(appState: AppState.shared)
         SoundCuePlayer.shared.play(.noted)
-        AppState.shared.appendLog("Steer: \(trimmed)")
+        AppState.shared.appendLog("Steering received (\(trimmed.count) characters)")
     }
 
     public func clearSession(showConfirmation: Bool = true) {
@@ -2570,7 +2570,7 @@ public final class JarvisOrchestrator {
                 }
                 state.phase = .sleeping
                 WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
-                state.appendLog("Ignored side conversation: \"\(command.prefix(60))\"")
+                state.appendLog("Ignored side conversation")
                 return
             }
 
