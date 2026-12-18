@@ -2690,12 +2690,12 @@ public final class JarvisOrchestrator {
                 if let t = a.target { parts.append(t) }
                 if let u = a.url { parts.append(u) }
                 if let q = a.query { parts.append(q) }
-                if let txt = a.text { parts.append("\"\(txt.prefix(30))\"") }
+                if let txt = a.text { parts.append("\(txt.count) chars") }
                 return parts.joined(separator: " ")
             }.joined(separator: "; ")
             let rawMemo = [
                 plan.say.map { "Replied: \($0)" },
-                actionSummary.isEmpty ? nil : "Ran: \(actionSummary)"
+                actionSummary.isEmpty ? nil : "Planned: \(actionSummary)"
             ].compactMap { $0 }.joined(separator: " | ")
             let assistantMemo = privacyEnabled ? PrivacyRedactor.redactText(rawMemo) : rawMemo
             sessionMessages.append(ConversationMessage(
@@ -3046,7 +3046,7 @@ public final class JarvisOrchestrator {
                 let firstLine = m.text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
                 let clean: String
                 if (m.role == .user && firstLine.hasPrefix("USER COMMAND:"))
-                    || (m.role == .assistant && (firstLine.hasPrefix("Replied:") || firstLine.hasPrefix("Ran:"))) {
+                    || (m.role == .assistant && (firstLine.hasPrefix("Replied:") || firstLine.hasPrefix("Ran:") || firstLine.hasPrefix("Planned:"))) {
                     clean = String(firstLine.prefix(160))
                 } else {
                     clean = "Turn observation."
@@ -3637,14 +3637,12 @@ public final class JarvisOrchestrator {
             let frontBundle = frontAppNow?.bundleIdentifier ?? ""
             if !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle),
                (!privacyOn || !PrivacyAppPolicy.isPrivacyBlocked(appName: frontAppNow?.localizedName ?? "", bundleID: frontBundle, userExcludedApps: excludedApps)) {
-                await runTier0KeyAction {
-                    InputInjector.shared.pressHotkey(["cmd", "f"])
-                    usleep(55_000)
-                    InputInjector.shared.typeText(findQuery)
-                    usleep(25_000)
-                    InputInjector.shared.pressKey("return")
-                }
-                return ("", nil)
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
+                let reply = await TextStep.find(
+                    findQuery, pid: frontAppNow?.processIdentifier ?? 0, privacy: privacyOn, excluded: excludedApps
+                )
+                if !reply.isEmpty, let taskID { stopForUnconfirmedEdit(taskID: taskID, detail: reply) }
+                return (reply, nil)
             }
         }
 
@@ -3713,6 +3711,7 @@ public final class JarvisOrchestrator {
             ? strippedRaw
             : raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if typeSource.lowercased().hasPrefix("type ") && typeSource.count > 5 {
+            guard !Self.looksLikeMultiStepGoal(typeSource) else { return (nil, nil) }
             if InputInjector.shared.isSecureInputActive() {
                 return ("Password field active — type it manually.", nil)
             }
@@ -3731,7 +3730,23 @@ public final class JarvisOrchestrator {
                 allowedWebHosts: allowedWebHosts,
                 privacyShieldEnabled: privacyOn
             ) == nil {
-                await runTier0KeyAction { InputInjector.shared.typeText(txt) }
+                let token = InputInjector.shared.beginAgentActing()
+                defer { InputInjector.shared.endAgentActing(token: token) }
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
+                let edit = await TextStep.perform {
+                    TextStep.edit(txt, mode: .insert, pid: frontPID, privacy: privacyOn, excluded: excludedApps)
+                }
+                guard !Task.isCancelled else { return ("", nil) }
+                guard let receipt = edit?.receipt, edit?.verified == true else {
+                    let detail = edit?.detail ?? TextStep.unavailable
+                    if let taskID { stopForUnconfirmedEdit(taskID: taskID, detail: detail) }
+                    return (detail, nil)
+                }
+                ActionJournal.shared.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
+                ActionJournal.shared.recordEdit(receipt, charCount: txt.count, replacement: false)
+                if let summary = ActionJournal.shared.finishTask() {
+                    state.showUndoChip(summary: summary, durationSeconds: 4)
+                }
                 return ("", nil)
             }
             return (nil, nil)
@@ -4247,6 +4262,26 @@ public final class JarvisOrchestrator {
         return true
     }
 
+    private func finishEdit(_ edit: TextEditResult?, taskID: UUID?, count: Int, replacement: Bool) -> SingleExecResult {
+        guard let taskID, isTaskStillCurrent(taskID), let edit, edit.verified, let receipt = edit.receipt else {
+            return SingleExecResult(edit?.detail ?? TextStep.unavailable, failed: true)
+        }
+        ActionJournal.shared.recordEdit(receipt, charCount: count, replacement: replacement)
+        return SingleExecResult(edit.detail)
+    }
+
+    // Killing just the stream leaves its unconsumed suffix eligible for batch execution.
+    // End the command instead: neither a queued Return nor a fresh model turn may replay
+    // an edit that the app might already have accepted.
+    private func stopForUnconfirmedEdit(taskID: UUID, detail: String) {
+        guard isTaskStillCurrent(taskID) else { return }
+        activeTask?.cancel()
+        let state = AppState.shared
+        state.phase = .sleeping
+        WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+        state.showReply(detail, autoHideAfter: 5.5)
+    }
+
     /// Serial `@MainActor` runner fed via a deterministic `AsyncStream<ActionStep>` so:
     /// - Streamed actions are yielded synchronously inside the SSE loop (never racing with post-stream `executeBatch`).
     /// - `cancelAndStop()` immediately halts queued actions on Stop/error (never firing zombie clicks after `.sleeping`).
@@ -4351,7 +4386,7 @@ public final class JarvisOrchestrator {
                     }
                 }
 
-                if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
+                if TextStep.isEdit(action.op) && InputInjector.shared.isSecureInputActive() {
                     hitSecureInput = true
                     haltedForPostStream = true
                     results.append("PAUSED: macOS Secure Input (password field) is active.")
@@ -4369,13 +4404,8 @@ public final class JarvisOrchestrator {
                         preClickFrontPID: lastClickPrePID,
                         preClickWindowFrame: lastClickPreWindowFrame
                     ) {
-                        results.append("type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
-                        anyActionFailed = true
-                        executedCount += 1
-                        lastActionWasClick = false
-                        pendingSettleNs = 0
-                        lastActionFinishedAt = CFAbsoluteTimeGetCurrent()
-                        continue
+                        orchestrator.stopForUnconfirmedEdit(taskID: taskID, detail: "Click inside the intended text field, then try again.")
+                        return
                     }
                 }
 
@@ -4550,6 +4580,8 @@ public final class JarvisOrchestrator {
                         excludedApps: excludedApps,
                         taskID: taskID,
                         alreadyDodged: false,
+                        expectedPID: stepPreFrontPID,
+                        expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
                         shouldVerifyROI: shouldVerifyROI,
@@ -4568,6 +4600,10 @@ public final class JarvisOrchestrator {
                     didClearInlineDrawings = true
                 }
                 executedCount += 1
+                if exec.failed && TextStep.isEdit(action.op) {
+                    orchestrator.stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
+                    return
+                }
                 if exec.failed { anyActionFailed = true }
                 if exec.roiUnchanged { roiUnchanged = true }
                 if let pt = exec.clickedPoint { lastClickPoint = pt }
@@ -4731,7 +4767,7 @@ public final class JarvisOrchestrator {
                 break
             }
 
-            if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
+            if TextStep.isEdit(action.op) && InputInjector.shared.isSecureInputActive() {
                 log.append("PAUSED: macOS Secure Input (password field) is active.")
                 return (log, didNavOrSearch, didHover, anyActionFailed, true, roiUnchanged, lastClickPoint)
             }
@@ -4747,10 +4783,9 @@ public final class JarvisOrchestrator {
                     preClickFrontPID: lastClickPrePID,
                     preClickWindowFrame: lastClickPreWindowFrame
                 ) {
-                    log.append("type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
+                    stopForUnconfirmedEdit(taskID: taskID, detail: "Click inside the intended text field, then try again.")
                     anyActionFailed = true
-                    lastActionWasClick = false
-                    continue
+                    break
                 }
             }
 
@@ -4985,6 +5020,8 @@ public final class JarvisOrchestrator {
                     excludedApps: excludedApps,
                     taskID: taskID,
                     alreadyDodged: false,
+                    expectedPID: stepPreFrontPID,
+                    expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
                     shouldVerifyROI: shouldVerifyROI,
@@ -5006,6 +5043,10 @@ public final class JarvisOrchestrator {
                 didClearInlineDrawings = true
             }
             if exec.failed { anyActionFailed = true }
+            if exec.failed && TextStep.isEdit(action.op) {
+                stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
+                break
+            }
             if exec.roiUnchanged { roiUnchanged = true }
             if let pt = exec.clickedPoint {
                 lastClickPoint = pt
@@ -5049,6 +5090,8 @@ public final class JarvisOrchestrator {
         taskID: UUID? = nil,
         alreadyDodged: Bool = false,
         knownTarget: (pid: pid_t, appName: String, bundleID: String)? = nil,
+        expectedPID: pid_t = 0,
+        expectedTextPoint: CGPoint? = nil,
         expectedAXTitle: String? = nil,
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
@@ -5141,19 +5184,16 @@ public final class JarvisOrchestrator {
             }.value
             return SingleExecResult(r.detail, failed: !r.ok)
 
-        case "replace_selection":
+        case "type_text", "replace_selection":
             guard let txt = a.text else { return SingleExecResult("missing text", failed: true) }
-            guard !InputInjector.shared.isSecureInputActive() else {
-                return SingleExecResult("Blocked replace_selection inside password field", failed: true)
+            let replace = a.op == "replace_selection"
+            let edit = await TextStep.perform {
+                TextStep.edit(
+                    txt, mode: replace ? .replaceSelection : .insert, pid: expectedPID, point: expectedTextPoint,
+                    privacy: privacyOn, excluded: excludedApps
+                )
             }
-            ActionJournal.shared.record(.replacedSelection(
-                charCount: txt.count,
-                bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            ))
-            let ok = await Task.detached(priority: .high) {
-                InputInjector.shared.pasteReplacingSelection(txt)
-            }.value
-            return SingleExecResult(ok ? "replaced selection (\(txt.count) chars)" : "failed to replace selection", failed: !ok)
+            return finishEdit(edit, taskID: taskID, count: txt.count, replacement: replace)
 
         case "guide_steps":
             guard Self.commandExplicitlyRequestedGuide(activeUserCommand) else {
@@ -5275,13 +5315,13 @@ public final class JarvisOrchestrator {
                 }
             }
             let bgOnly = state.backgroundModeEnabled
-            let r = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.setValue(id: id, value: text, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
-            }.value
+            let r = await TextStep.perform {
+                AccessibilityEngine.shared.setTextValue(id: id, value: text, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+            }
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
             }
-            return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
+            return finishEdit(r.result, taskID: taskID, count: text.count, replacement: true)
 
         case "ocr_click":
             guard let target = a.target else { return SingleExecResult("missing target", failed: true) }
@@ -5574,17 +5614,6 @@ public final class JarvisOrchestrator {
                 InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: targetPt, preserveCursor: keepCursor)
             }.value
             return SingleExecResult("scrolled")
-
-        case "type_text":
-            guard let txt = a.text else { return SingleExecResult("missing text", failed: true) }
-            ActionJournal.shared.record(.typedText(
-                charCount: txt.count,
-                bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            ))
-            await Task.detached(priority: .high) {
-                InputInjector.shared.typeText(txt)
-            }.value
-            return SingleExecResult("typed \(txt.count) chars")
 
         case "hotkey":
             guard let keys = a.keys, !keys.isEmpty else { return SingleExecResult("missing keys", failed: true) }

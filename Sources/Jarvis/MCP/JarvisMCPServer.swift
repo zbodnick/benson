@@ -439,8 +439,11 @@ public enum JarvisMCPServer {
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
-            InputInjector.shared.typeText(text)
-            return textContent("Typed \(text.count) chars")
+            let edit = TextStep.edit(
+                text, mode: .insert, pid: front?.processIdentifier ?? 0,
+                privacy: prefs.enabled, excluded: prefs.excludedApps
+            )
+            return textContent(edit?.detail ?? TextStep.unavailable, isError: edit?.verified != true)
 
         case "benson_hotkey", "jarvis_hotkey":
             let keys = (args["keys"] as? [String]) ?? (args["key"] as? String).map { [$0] } ?? []
