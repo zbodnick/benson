@@ -257,6 +257,7 @@ public final class JarvisOrchestrator {
 
     private var activeTask: Task<Void, Never>?
     private var activeTaskID: UUID = UUID()
+    private var effects = ExpectedEffects<TextEditReceipt>()
     private var activeStreamRunner: LiveStreamBatchRunner?
     private var activeWaitTask: Task<Void, Never>?
     private var steeringTriageTask: Task<Void, Never>?
@@ -348,17 +349,6 @@ public final class JarvisOrchestrator {
     /// Ops eligible for tail-safe duplicate-frame skipping when SCStream confirms the display stayed `.idle`.
     private nonisolated static let unchangedSkipEligibleOps: Set<String> = [
         "wait_ms", "web_search", "fetch_url", "cdp_eval", "clipboard_set", "clear_drawings"
-    ]
-
-    /// Canvas/design apps where focused text elements are not exposed via standard macOS AX text roles.
-    private nonisolated static let canvasTypingApps: Set<String> = [
-        "figma", "adobe photoshop", "photoshop", "adobe illustrator", "illustrator",
-        "sketch", "blender", "freeform", "affinity designer", "affinity photo",
-        "canva", "miro", "excalidraw"
-    ]
-
-    private nonisolated static let canvasWindowTitleCues: [String] = [
-        "figma", "google docs", "google sheets", "google slides", "canva", "miro", "excalidraw", "tldraw", "photoshop"
     ]
 
     private nonisolated static let closeUntrustedTagRegex = (try? NSRegularExpression(
@@ -1217,6 +1207,7 @@ public final class JarvisOrchestrator {
             guard let self else { return }
             defer {
                 if self.activeTaskID == taskID {
+                    self.effects = ExpectedEffects()
                     self.activeTask = nil
                     self.activeStreamRunner = nil
                 }
@@ -1436,6 +1427,7 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        effects = ExpectedEffects()
         activeTaskID = UUID()
         activeWaitTask?.cancel()
         activeWaitTask = nil
@@ -1667,6 +1659,7 @@ public final class JarvisOrchestrator {
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
+            effects.observedDesktop()
             // Keep open-session Turn 1 silent ONLY while optional fast triage checks for side chatter;
             // otherwise show the Thinking orb IMMEDIATELY so Benson never looks stuck or invisible!
             if !willTriageOpenSession || turn >= 2 {
@@ -2679,7 +2672,8 @@ public final class JarvisOrchestrator {
                 ? Array(plan.actions.dropFirst(streamExecutedCount))
                 : []
 
-            if !remainingActions.isEmpty && !hitSecureInputBlocker && steeringQueue.isEmpty {
+            if !remainingActions.isEmpty && !hitSecureInputBlocker && !streamAnyFailed
+                && !effects.needsObservation && steeringQueue.isEmpty {
                 if fromOpenSession && !didStreamSay {
                     dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
                 }
@@ -2724,6 +2718,16 @@ public final class JarvisOrchestrator {
                 lastClickROIUnchanged = false
             }
             lastStepResults = combinedResults
+            if anyActionFailed {
+                lastStepResults.append("Stopped at the first failed prerequisite. Unexecuted steps were discarded. Replan from the new observation.")
+                forceScreenshot = true
+                if turn == maxTurns {
+                    state.phase = .sleeping
+                    WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+                    state.showReply("A required step failed. Check the current window before continuing.", autoHideAfter: 5)
+                    return
+                }
+            }
 
             if hitSecureInputBlocker {
                 state.phase = .sleeping
@@ -4178,39 +4182,11 @@ public final class JarvisOrchestrator {
         return frame?.toLogicalPoint(imageX: ex, imageY: ey) ?? CGPoint(x: ex, y: ey)
     }
 
-    private func shouldSkipTypeAfterClick(
-        frontmostApp: String,
-        preClickFrontPID: pid_t,
-        preClickWindowFrame: CGRect?
-    ) async -> Bool {
-        let trusted = await Task.detached(priority: .high) {
-            AccessibilityEngine.shared.isTrusted(prompt: false)
-        }.value
-        guard trusted else { return false }
-        if Self.canvasTypingApps.contains(frontmostApp.lowercased()) { return false }
-        let curPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        if preClickFrontPID > 0 && curPID != preClickFrontPID { return false }
-        let check: (isTextInput: Bool, title: String, frame: CGRect?) = await Task.detached(priority: .high) {
-            let isInput = AccessibilityEngine.shared.isFocusedElementTextInput()
-            let win = AccessibilityEngine.shared.focusedWindow(for: curPID > 0 ? curPID : nil)
-            return (isInput, win?.title ?? "", win?.frame)
-        }.value
-        if check.isTextInput { return false }
-        let titleLow = check.title.lowercased()
-        if Self.canvasWindowTitleCues.contains(where: { titleLow.contains($0) }) { return false }
-        if let pre = preClickWindowFrame, let cur = check.frame {
-            if abs(pre.minX - cur.minX) > 4 || abs(pre.minY - cur.minY) > 4
-                || abs(pre.width - cur.width) > 4 || abs(pre.height - cur.height) > 4 {
-                return false
-            }
-        }
-        return true
-    }
-
     private func finishEdit(_ edit: TextEditResult?, taskID: UUID?, count: Int, replacement: Bool) -> SingleExecResult {
         guard let taskID, isTaskStillCurrent(taskID), let edit, edit.verified, let receipt = edit.receipt else {
             return SingleExecResult(edit?.detail ?? TextStep.unavailable, failed: true)
         }
+        effects.verified(receipt)
         ActionJournal.shared.recordEdit(receipt, charCount: count, replacement: replacement)
         return SingleExecResult(edit.detail)
     }
@@ -4298,9 +4274,6 @@ public final class JarvisOrchestrator {
             var lastActionFinishedAt: CFAbsoluteTime = 0
             var boostedHighFPS = false
             var didClearInlineDrawings = false
-            var lastActionWasClick = false
-            var lastClickPrePID: pid_t = 0
-            var lastClickPreWindowFrame: CGRect? = nil
 
             for await action in stream {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
@@ -4340,21 +4313,6 @@ public final class JarvisOrchestrator {
                 let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
                 let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
-                if action.op == "type_text" && lastActionWasClick {
-                    if await orchestrator.shouldSkipTypeAfterClick(
-                        frontmostApp: liveFrontApp,
-                        preClickFrontPID: lastClickPrePID,
-                        preClickWindowFrame: lastClickPreWindowFrame
-                    ) {
-                        orchestrator.stopForUnconfirmedEdit(taskID: taskID, detail: "Click inside the intended text field, then try again.")
-                        return
-                    }
-                }
-
-                let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
-                let stepPreWindowFrame: CGRect? = isClickForFocusGuard
-                    ? await JarvisOrchestrator.focusedWindowHintOffMain(for: stepPreFrontPID)?.frame
-                    : nil
                 let isHardwareInput = Self.isHardwareInputOp(action.op)
                 let wasWebTainted = orchestrator.sessionWebTainted
                 let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
@@ -4368,10 +4326,7 @@ public final class JarvisOrchestrator {
                         results.append("\(action.op): Blocked pointer action overlapping active confirmation card")
                         anyActionFailed = true
                         executedCount += 1
-                        lastActionWasClick = false
-                        pendingSettleNs = 0
-                        lastActionFinishedAt = CFAbsoluteTimeGetCurrent()
-                        continue
+                        break
                     }
                     state.liveStatusText = JarvisOrchestrator.narratingStatusLabel(for: action)
                     state.phase = .acting
@@ -4525,7 +4480,7 @@ public final class JarvisOrchestrator {
                         observation: desktop,
                         initialStep: executedCount == 0,
                         expectedPID: stepPreFrontPID,
-                        expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
+                        expectedTextPoint: orchestrator.effects.focusPoint,
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
                         shouldVerifyROI: shouldVerifyROI,
@@ -4564,15 +4519,10 @@ public final class JarvisOrchestrator {
                 }
                 results.append("\(action.op): \(exec.detail)")
 
-                if isClickForFocusGuard {
-                    lastActionWasClick = true
-                    lastClickPrePID = stepPreFrontPID
-                    lastClickPreWindowFrame = stepPreWindowFrame
-                } else {
-                    lastActionWasClick = false
-                }
-
-                if exec.waitedForROI {
+                orchestrator.effects.record(op: action.op, failed: exec.failed, point: exec.clickedPoint,
+                                            mutatingUI: JarvisOrchestrator.isScreenMutatingOp(action.op))
+                if orchestrator.effects.needsObservation { break }
+                if exec.waitedForROI || TextStep.isEdit(action.op) {
                     pendingSettleNs = 0
                 } else {
                     pendingSettleNs = (action.op == "hotkey" || action.op == "click" || action.op == "double_click")
@@ -4676,9 +4626,6 @@ public final class JarvisOrchestrator {
         var roiUnchanged = false
         var lastClickPoint: CGPoint? = nil
         var didClearInlineDrawings = false
-        var lastActionWasClick = false
-        var lastClickPrePID: pid_t = 0
-        var lastClickPreWindowFrame: CGRect? = nil
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
         let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
@@ -4721,23 +4668,8 @@ public final class JarvisOrchestrator {
             let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
             let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
-            if action.op == "type_text" && lastActionWasClick {
-                if await shouldSkipTypeAfterClick(
-                    frontmostApp: liveFrontApp,
-                    preClickFrontPID: lastClickPrePID,
-                    preClickWindowFrame: lastClickPreWindowFrame
-                ) {
-                    stopForUnconfirmedEdit(taskID: taskID, detail: "Click inside the intended text field, then try again.")
-                    anyActionFailed = true
-                    break
-                }
-            }
-
-            let nextIsTypeText = (idx < actions.count - 1 && actions[idx + 1].op == "type_text")
+            let nextIsTypeText = idx + 1 < actions.count && ExpectedEffects<TextEditReceipt>.needsBinding(actions[idx + 1].op)
             let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
-            let stepPreWindowFrame: CGRect? = (isClickForFocusGuard && nextIsTypeText)
-                ? await Self.focusedWindowHintOffMain(for: stepPreFrontPID)?.frame
-                : nil
             let shouldVerifyROI = isClickForFocusGuard && !nextIsTypeText
             let isHardwareInput = ["click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "ax_press", "ax_set_value"].contains(action.op)
             let wasWebTainted = sessionWebTainted
@@ -4750,8 +4682,7 @@ public final class JarvisOrchestrator {
                     || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
                     log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
                     anyActionFailed = true
-                    lastActionWasClick = false
-                    continue
+                    break
                 }
 
                 state.liveStatusText = Self.narratingStatusLabel(for: action)
@@ -4839,8 +4770,7 @@ public final class JarvisOrchestrator {
                         || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
                         log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
                         anyActionFailed = true
-                        lastActionWasClick = false
-                        continue
+                        break
                     }
                     state.phase = .acting
                     state.liveStatusText = Self.narratingStatusLabel(for: action)
@@ -4967,7 +4897,7 @@ public final class JarvisOrchestrator {
                     observation: desktop,
                     initialStep: idx == 0 && streamedCount == 0,
                     expectedPID: stepPreFrontPID,
-                    expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
+                    expectedTextPoint: effects.focusPoint,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
                     shouldVerifyROI: shouldVerifyROI,
@@ -5010,16 +4940,12 @@ public final class JarvisOrchestrator {
             }
             log.append("\(action.op): \(exec.detail)")
 
-            if isClickForFocusGuard {
-                lastActionWasClick = true
-                lastClickPrePID = stepPreFrontPID
-                lastClickPreWindowFrame = stepPreWindowFrame
-            } else {
-                lastActionWasClick = false
-            }
+            effects.record(op: action.op, failed: exec.failed, point: exec.clickedPoint, mutatingUI: Self.isScreenMutatingOp(action.op))
+            if effects.needsObservation { break }
 
             // Skip settle sleep on the final action of a batch or when ROI verification already waited 90 ms.
-            if idx < actions.count - 1 && !exec.waitedForROI {
+            if idx < actions.count - 1 && !exec.waitedForROI && !TextStep.isEdit(action.op)
+                && !(isClickForFocusGuard && nextIsTypeText) {
                 let settleNs: UInt64 = (action.op == "hotkey" || action.op == "click" || action.op == "double_click")
                     ? 65_000_000
                     : 20_000_000
@@ -5047,6 +4973,19 @@ public final class JarvisOrchestrator {
     ) async -> SingleExecResult {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
+
+        if let taskID, let receipt = effects.prerequisite(for: a.op) {
+            // This runs after the outer safety/confirmation path, including when
+            // a stream hands its remaining actions to the batch runner.
+            let valid = await TextStep.perform {
+                !Task.isCancelled && TextInteractionEngine.shared.validate(receipt)
+            }
+            guard isTaskStillCurrent(taskID), valid, steeringQueue.isEmpty else {
+                let detail = "The edit or its destination changed. Check the draft before continuing."
+                if steeringQueue.isEmpty { stopForUnconfirmedEdit(taskID: taskID, detail: detail) }
+                return SingleExecResult(detail, failed: true)
+            }
+        }
 
         func mapPoint(_ x: Double, _ y: Double) -> CGPoint {
             if let frame {

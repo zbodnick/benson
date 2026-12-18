@@ -27,12 +27,22 @@ enum TextStep {
         privacy: Bool, excluded: Set<String>
     ) -> TextEditResult? {
         let engine = TextInteractionEngine.shared
-        guard pid > 0, !Task.isCancelled,
-              let target = engine.capture(
+        let revision = InputInjector.shared.userInputRevision
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        // Probe immediately after a click. Only a not-yet-focused control
+        // warrants waiting; never retry dispatch or follow a physical click.
+        repeat {
+            guard pid > 0, !Task.isCancelled, InputInjector.shared.userInputRevision == revision,
+                  !InputInjector.shared.isSecureInputActive() else { return nil }
+            if let target = engine.capture(
                 privacyShieldEnabled: privacy, excludedAppNames: excluded,
                 expectedPID: pid, expectedPoint: point
-              ) else { return nil }
-        return engine.edit(text, in: target, mode: mode)
+            ), InputInjector.shared.userInputRevision == revision {
+                return engine.edit(text, in: target, mode: mode)
+            }
+            guard point != nil, ContinuousClock.now < deadline else { return nil }
+            usleep(12_000)
+        } while true
     }
 
     /// Cmd+F may be ignored or open a native panel asynchronously. Never type
