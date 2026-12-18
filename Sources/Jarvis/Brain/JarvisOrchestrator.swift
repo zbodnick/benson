@@ -3041,7 +3041,7 @@ public final class JarvisOrchestrator {
 
     /// Final commands only. Validate the exact operation against live state before
     /// sending it to the same URL and key paths used by the other Tier 0 commands.
-    private func executeLocalBrowserCommand(_ plan: LocalBrowserCommand, raw: String, taskID: UUID?) async -> String? {
+    private func executeLocalBrowserCommand(_ plan: LocalBrowserCommand, taskID: UUID?) async -> String? {
         guard let step = plan.action else { return nil }
         if let taskID, !isTaskStillCurrent(taskID) { return "" }
         let state = AppState.shared
@@ -3064,11 +3064,20 @@ public final class JarvisOrchestrator {
                 secureInput: InputInjector.shared.isSecureInputActive(),
                 background: state.backgroundModeEnabled
             ), let pid = front?.processIdentifier, let keys = step.keys else { return nil }
-            await runTier0KeyAction {
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                      !InputInjector.shared.isSecureInputActive() else { return }
-                InputInjector.shared.pressHotkey(keys)
+            guard !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundle),
+                  !privacyOn || !PrivacyAppPolicy.isPrivacyBlocked(
+                    appName: name, bundleID: bundle, userExcludedApps: excluded
+                  ) else { return "Browser excluded by Privacy Shield." }
+            let revision = InputInjector.shared.userInputRevision
+            let sent = await TextStep.perform {
+                let input = InputInjector.shared
+                guard !Task.isCancelled, !input.isSecureInputActive(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      input.userInputRevision == revision else { return false }
+                return input.pressHotkey(keys)
             }
+            guard sent else { return "Couldn't switch tabs. Check the active browser." }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
             return ""
         case .search(let url), .navigate(let url):
             if privacyOn && PrivacyAppPolicy.isPrivacyBlocked(
@@ -3082,12 +3091,18 @@ public final class JarvisOrchestrator {
                 activateBrowser: !state.backgroundModeEnabled,
                 cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
             )
-            guard result.ok else { return nil }
+            // After dispatch, never hand a possibly completed navigation back to
+            // the model for a second attempt.
+            guard result.ok else { return "Couldn't confirm navigation. Check the browser." }
             ScreenVisionEngine.shared.invalidateBufferedFrame()
             if let taskID, !isTaskStillCurrent(taskID) { return "" }
             sessionWebTainted = true
             if let host = url.host?.lowercased() { allowedWebHosts.insert(host) }
-            recordTier0SessionExchange(command: raw, summary: "open_url \(url.absoluteString)")
+            if case .navigate = plan {
+                recordTier0SessionExchange(command: "Open browser destination", summary: "open_url \(url.absoluteString)")
+            } else {
+                recordTier0SessionExchange(command: "Search \(url.host ?? "website")", summary: "Opened search results")
+            }
             return ""
         case .unrelated, .deferToModel:
             return nil
@@ -3139,7 +3154,7 @@ public final class JarvisOrchestrator {
             case .unrelated: break
             case .deferToModel: return (nil, nil)
             case .search, .navigate, .selectTab:
-                return (await executeLocalBrowserCommand(plan, raw: raw, taskID: taskID), nil)
+                return (await executeLocalBrowserCommand(plan, taskID: taskID), nil)
             }
         }
 
