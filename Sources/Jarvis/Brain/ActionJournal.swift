@@ -171,7 +171,7 @@ public final class ActionJournal {
             case .typedText, .replacedSelection:
                 guard let receipt = receipts[index], Date().timeIntervalSince(snap.finishedAt) < 60,
                       await TextStep.perform({
-                          !Task.isCancelled && TextInteractionEngine.shared.validate(receipt)
+                          !Task.isCancelled && TextInteractionEngine.shared.validateForUndo(receipt)
                               && InputInjector.shared.pressHotkey(["cmd", "z"])
                       }) else {
                     skippedEdit = true
