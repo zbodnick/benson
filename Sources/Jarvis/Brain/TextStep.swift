@@ -7,6 +7,15 @@ enum TextStep {
         op == "type_text" || op == "replace_selection" || op == "ax_set_value"
     }
 
+    /// An empty replacement is a recognized but incomplete request, not a clear.
+    static func dictationRevision(_ command: String) -> String? {
+        let lead = "replace my last dictation with"
+        guard command.lowercased().hasPrefix(lead) else { return nil }
+        let suffix = command.dropFirst(lead.count)
+        guard suffix.isEmpty || suffix.first?.isWhitespace == true else { return nil }
+        return suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     @concurrent static func perform<T: Sendable>(_ operation: @Sendable () -> T) async -> T {
         operation()
     }

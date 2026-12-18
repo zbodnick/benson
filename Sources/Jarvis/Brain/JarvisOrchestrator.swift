@@ -435,6 +435,7 @@ public final class JarvisOrchestrator {
 
     public func startDictation(id: UUID, mode: DictationMode) -> Bool {
         dictation.cancel()
+        _ = ActionJournal.shared.takeDictation()
         cancelSpeculativeDraft()
         cancelWarmPerception()
         let revision = InputInjector.shared.userInputRevision
@@ -479,6 +480,7 @@ public final class JarvisOrchestrator {
             if let summary = journal.finishTask() {
                 AppState.shared.showUndoChip(summary: summary, durationSeconds: 4.0)
             }
+            journal.rememberDictation(edits.map { $0.0 })
             SoundCuePlayer.shared.play(.done)
         }
         return true
@@ -1366,6 +1368,7 @@ public final class JarvisOrchestrator {
     }
 
     public func emergencyStop(reason: String = "Stopped.") {
+        _ = ActionJournal.shared.takeDictation()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
@@ -1399,6 +1402,7 @@ public final class JarvisOrchestrator {
     /// Put Jarvis completely dormant until the wake word ("Jarvis") or manual hotkey is triggered again.
     /// Immediately cancels active work, hides the status pill (0ms), and lets Parakeet & SCStream auto-unload.
     public func sleepListening(reason: String? = nil) {
+        _ = ActionJournal.shared.takeDictation()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
@@ -3137,6 +3141,30 @@ public final class JarvisOrchestrator {
 
         // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
         let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
+        if expansionDepth == 0, let replacement = TextStep.dictationRevision(strippedRaw) {
+            let journal = ActionJournal.shared
+            guard !fromOpenSession, !untrustedOrigin, !replacement.isEmpty,
+                  !Self.looksLikeMultiStepGoal(replacement), let receipt = journal.takeDictation(),
+                  Self.allowedDictationApp()?.processIdentifier == receipt.target.pid else {
+                return ("I need an unchanged recent dictation in the current field.", nil)
+            }
+            let state = AppState.shared
+            let privacy = state.enablePrivacyShield
+            let excluded = privacy ? state.excludedAppNameSet() : []
+            let step = ActionStep(op: "ax_set_value", text: replacement)
+            guard SafetyGate.evaluateRisk(
+                for: step, frontmostApp: receipt.target.appName, frontmostBundleID: receipt.target.bundleID,
+                excludedAppNames: excluded, webTainted: sessionWebTainted,
+                allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacy
+            ) == nil else { return ("I couldn’t safely revise this draft.", nil) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            let result = await TextStep.perform {
+                TextInteractionEngine.shared.reviseDraft(receipt, value: replacement, privacy: privacy, excluded: excluded)
+            }
+            guard !Task.isCancelled else { return ("", nil) }
+            if result.dispatched { journal.clear() }
+            return (result.verified ? "" : result.detail, nil)
+        }
         if !untrustedOrigin, let recCmd = ScreenRecorderEngine.parseCommand(effectiveRaw) {
             switch recCmd {
             case .start(let countdown):
@@ -3626,7 +3654,9 @@ public final class JarvisOrchestrator {
             ? strippedRaw
             : raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if typeSource.lowercased().hasPrefix("type ") && typeSource.count > 5 {
-            guard !Self.looksLikeMultiStepGoal(typeSource) else { return (nil, nil) }
+            guard !Self.looksLikeMultiStepGoal(typeSource),
+                  !typeSource.lowercased().hasPrefix("type in "),
+                  !typeSource.lowercased().hasPrefix("type into ") else { return (nil, nil) }
             if InputInjector.shared.isSecureInputActive() {
                 return ("Password field active — type it manually.", nil)
             }
@@ -6468,6 +6498,7 @@ public final class JarvisOrchestrator {
     }
 
     private nonisolated static func looksLikeFastPathCandidate(_ raw: String) -> Bool {
+        if TextStep.dictationRevision(stripLeadingFillersAndPoliteLead(raw)) != nil { return true }
         let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
         let cleaned = stripLeadingFillersAndPoliteLead(raw).trimmingCharacters(in: trimChars)
         let low = cleaned.lowercased()
