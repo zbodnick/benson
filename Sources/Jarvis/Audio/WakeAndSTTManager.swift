@@ -1616,6 +1616,10 @@ public final class WakeAndSTTManager {
 
     public func stopListening() {
         onDictationCancel?(nil) // Includes an utterance already draining after EOS.
+        if (isLiveDictating || smartDictationID != nil) && !JarvisOrchestrator.shared.hasRunningTask {
+            AppState.shared.phase = .sleeping
+            AppState.shared.liveStatusText = ""
+        }
         smartDictationID = nil
         liveDictation = nil
         routeChangeTask?.cancel()
@@ -2437,6 +2441,7 @@ public final class WakeAndSTTManager {
         if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredPerceptionWarmup && !isTrailing,
            silenceMs >= 220, sinceTextMs >= 120,
            wordCount >= 3,
+           Self.parseLiveDictation(from: latestCommandText) == nil,
            !Self.looksLikeThirdPersonOrHypothetical(latestCommandText) {
             hasFiredPerceptionWarmup = true
             onPerceptionWarmup?(latestCommandText)
@@ -2447,6 +2452,7 @@ public final class WakeAndSTTManager {
            !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeDraft && !isTrailing,
            silenceMs >= (usingEarlybird ? 240 : 260), sinceTextMs >= 130,
            wordCount >= 4,
+           Self.parseLiveDictation(from: latestCommandText) == nil,
            !Self.looksLikeThirdPersonOrHypothetical(latestCommandText) {
             hasFiredSpeculativeDraft = true
             let fromOpen = !capturedViaWakeWord && !capturedViaManualTrigger && AppState.shared.isSessionAwake
@@ -2968,9 +2974,9 @@ public final class WakeAndSTTManager {
         let match = Self.parseLiveDictation(from: cmd)
         if !isLiveDictating {
             // Never type casual open-mic chatter ("type of thing").
-            guard let match, capturedViaWakeWord || capturedViaManualTrigger || match.targetBox != nil,
-                  isFinal || match.body.contains(where: \.isWhitespace) else { return }
+            guard let match, capturedViaWakeWord || capturedViaManualTrigger || match.targetBox != nil else { return }
             AppState.shared.lastHeardPreview = ""
+            guard isFinal || match.body.contains(where: \.isWhitespace) else { return }
             let id = UUID()
             let accepted = onDictationStart?(id, .live(targetBox: match.targetBox)) == true
             liveDictation = LiveDictationCapture(id: accepted ? id : nil, targetBox: match.targetBox)
@@ -4280,7 +4286,9 @@ public final class WakeAndSTTManager {
     /// - `"type what's up guys"` -> `LiveDictationMatch(targetBox: nil, body: "what's up guys")`
     /// - `"type in the chat what's up guys"` -> `LiveDictationMatch(targetBox: "chat", body: "what's up guys")`
     public nonisolated static func parseLiveDictation(from rawCommand: String) -> LiveDictationMatch? {
-        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Normalize ASR spacing before picking a lead: "type  into" must not
+        // be parsed as plain "type" with an implicit destination.
+        let trimmed = rawCommand.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard trimmed.count >= 6 else { return nil }
         let low = trimmed.lowercased()
         guard !looksLikeThirdPersonOrHypothetical(low) else { return nil }
@@ -4300,20 +4308,15 @@ public final class WakeAndSTTManager {
 
         let workLow = work.lowercased()
         // Pattern 1: "type/say/write/dictate in(to) [the] <known box noun> <body...>"
-        let targetedLead: String?
-        if workLow.hasPrefix("type in ") { targetedLead = "type in " }
-        else if workLow.hasPrefix("type into ") { targetedLead = "type into " }
-        else if workLow.hasPrefix("write in ") { targetedLead = "write in " }
-        else if workLow.hasPrefix("say in ") { targetedLead = "say in " }
-        else if workLow.hasPrefix("dictate in ") { targetedLead = "dictate in " }
-        else { targetedLead = nil }
-
-        if let lead = targetedLead {
+        let targetedLeads = ["type in ", "type into ", "write in ", "write into ",
+                             "say in ", "say into ", "dictate in ", "dictate into "]
+        if let lead = targetedLeads.first(where: { workLow.hasPrefix($0) }) {
             var afterLead = String(work.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
             if afterLead.lowercased().hasPrefix("the ") {
                 afterLead = String(afterLead.dropFirst(4))
             }
             let afterLow = afterLead.lowercased()
+            guard !liveDictationBoxNouns.contains(afterLow) else { return nil }
             // Longest box noun match first ("chat box" before "chat", "search bar" before "search")
             for noun in liveDictationBoxNouns.sorted(by: { $0.count > $1.count }) {
                 if afterLow.hasPrefix(noun + " ") {
