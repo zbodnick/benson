@@ -15,6 +15,10 @@ final class DictationSessionTests: XCTestCase {
     func testNamedTargetMustBeTheRequestedInputNotAnIncidentalLabel() {
         XCTAssertTrue(DictationField.matches("chat box", role: "AXTextArea", label: "Chat…"))
         XCTAssertTrue(DictationField.matches("search bar", role: "SearchField", label: ""))
+        XCTAssertTrue(DictationField.matches("search bar", role: "TextField/SearchField", label: "(unlabeled)"))
+        XCTAssertTrue(DictationField.matches("chat", role: "TextArea/ContentEditable", label: "Chat"))
+        XCTAssertFalse(DictationField.matches("chat", role: "TextField/SearchField", label: "Chat"))
+        XCTAssertFalse(DictationField.matches("chat", role: "TextField/SecureTextField", label: "Chat"))
         XCTAssertFalse(DictationField.matches("chat", role: "TextField", label: "Search chat"))
         XCTAssertFalse(DictationField.matches("chat", role: "SearchField", label: "Chat"))
         XCTAssertFalse(DictationField.matches("chat", role: "TextArea", label: ""))
