@@ -69,6 +69,7 @@ private struct SingleExecResult: Sendable {
         "Gesture stopped. Check the result before continuing.", failed: true, interruptedGesture: true
     )
     let detail: String
+    let unconfirmedEffect: LocalEffect?
     let clickedPoint: CGPoint?
     let failed: Bool
     let roiUnchanged: Bool
@@ -89,9 +90,11 @@ private struct SingleExecResult: Sendable {
         deferredRect: CGRect? = nil,
         hardBlocked: Bool = false,
         userCancelled: Bool = false,
-        interruptedGesture: Bool = false
+        interruptedGesture: Bool = false,
+        unconfirmedEffect: LocalEffect? = nil
     ) {
         self.detail = detail
+        self.unconfirmedEffect = unconfirmedEffect
         self.clickedPoint = clickedPoint
         self.failed = failed
         self.roiUnchanged = roiUnchanged
@@ -101,6 +104,11 @@ private struct SingleExecResult: Sendable {
         self.hardBlocked = hardBlocked
         self.userCancelled = userCancelled
         self.interruptedGesture = interruptedGesture
+    }
+
+    init(_ effect: LocalEffect, _ outcome: EffectOutcome, reusedTab: Bool = false) {
+        let prefix = reusedTab && outcome == .observed ? "Focused existing tab. " : ""
+        self.init(prefix + outcome.detail(for: effect), unconfirmedEffect: outcome.unconfirmed(effect))
     }
 }
 
@@ -1584,7 +1592,7 @@ public final class JarvisOrchestrator {
             state.phase = .sleeping
             WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
             if !localReply.isEmpty {
-                state.appendLog("Jarvis: \(localReply)")
+                state.appendLog("Jarvis local reply (\(localReply.count) characters)")
                 SoundCuePlayer.shared.play(.done)
                 state.showReply(localReply, autoHideAfter: 2.5)
             }
@@ -1686,7 +1694,7 @@ public final class JarvisOrchestrator {
             turn += 1
             InteractionTrace.current?.count(.turn)
             var usedDraft = false
-            effects.observedDesktop()
+            if !effects.needsObservation { effects.observedDesktop() }
             // Keep open-session Turn 1 silent ONLY while optional fast triage checks for side chatter;
             // otherwise show the Thinking orb IMMEDIATELY so Benson never looks stuck or invisible!
             if !willTriageOpenSession || turn >= 2 {
@@ -2189,6 +2197,8 @@ public final class JarvisOrchestrator {
 
                 let (observed, evidence) = await desktopTask
                 desktop = observed
+                guard isTaskStillCurrent(taskID) else { return }
+                effects.observedDesktop()
                 cdpInfo = await cdpTask
                 let selectedText = await selectionTask
                 let finderPaths = await finderPathsTask
@@ -2666,8 +2676,7 @@ public final class JarvisOrchestrator {
                 if let key = a.key, !key.isEmpty { parts.append(key) }
                 if let keys = a.keys, !keys.isEmpty { parts.append(keys.joined(separator: "+")) }
                 if let dy = a.dy { parts.append("dy=\(dy)") }
-                if let t = a.target { parts.append(t) }
-                if let u = a.url { parts.append(u) }
+                if let t = a.target, !["open_url", "ax_menu", "fetch_url"].contains(a.op) { parts.append(t) }
                 if let q = a.query { parts.append(q) }
                 if let txt = a.text { parts.append("\(txt.count) chars") }
                 return parts.joined(separator: " ")
@@ -2768,7 +2777,7 @@ public final class JarvisOrchestrator {
                     lastClickGlobalPoint = pt
                 }
             }
-            if let deferredPlanAnnotations, !hitSecureInputBlocker, isTaskStillCurrent(taskID) {
+            if let deferredPlanAnnotations, !effects.needsObservation, !hitSecureInputBlocker, isTaskStillCurrent(taskID) {
                 await applyPlanAnnotations(
                     deferredPlanAnnotations,
                     frame: lastFrame,
@@ -2785,6 +2794,30 @@ public final class JarvisOrchestrator {
                 lastClickROIUnchanged = false
             }
             lastStepResults = combinedResults
+            if effects.needsObservation && !anyActionFailed {
+                // Acknowledgement isn't evidence. Never run a queued suffix,
+                // trust the old `done`, or keep its success claim in memory.
+                if didStreamSay { state.dismissReply() }
+                if sessionMessages.last?.role == .assistant {
+                    sessionMessages[sessionMessages.count - 1].text = "Stopped at an unconfirmed effect."
+                }
+                lastStepResults.append("Discarded remaining steps. Check the new observation; do not repeat the dispatched action or claim success without evidence.")
+                if turn == maxTurns {
+                    state.phase = .sleeping
+                    WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+                    state.showReply("I couldn't confirm the result. Check the app before continuing.", autoHideAfter: 5)
+                    return
+                }
+                pendingZoomRequest = nil
+                lastClickGlobalPoint = nil
+                lastClickROIUnchanged = false
+                unchangedScreenStreak = 0
+                lastFrame = nil
+                lastTurnEligibleForUnchangedSkip = false
+                forceScreenshot = !state.backgroundModeEnabled
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
+                continue
+            }
             if anyActionFailed {
                 stationary = nil
                 lastStepResults.append("Stopped at the first failed prerequisite. Unexecuted steps were discarded. Replan from the new observation.")
@@ -2903,7 +2936,7 @@ public final class JarvisOrchestrator {
                 continue
             }
 
-            if plan.done && !mustObserveNext {
+            if plan.done && !mustObserveNext && !effects.needsObservation {
                 InteractionTrace.current?.outcome(.planned)
                 let totalMs = elapsedMs(since: start, clock: clock)
                 state.lastLatencyMs = totalMs
@@ -2921,7 +2954,7 @@ public final class JarvisOrchestrator {
                 if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !say.isEmpty,
                    shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn) {
-                    state.appendLog("Jarvis: \(say)")
+                    state.appendLog("Jarvis reply (\(say.count) characters)")
                     // Contextual Skydive-style placement: anchor beside a drawing or cursor-targeted element;
                     // otherwise float cleanly at top-center below the status pill.
                     let replyAnchor: CGPoint? = {
@@ -3177,6 +3210,135 @@ public final class JarvisOrchestrator {
         }
     }
 
+    /// nil only when launch was rejected *before* dispatch, so Tier 0 can
+    /// still defer an unknown app name to normal planning.
+    private func dispatchApp(
+        _ canonical: String, privacy: Bool, excluded: Set<String>, autoFill: Bool = true
+    ) async -> SingleExecResult? {
+        let name = URL(fileURLWithPath: canonical).lastPathComponent.lowercased()
+        let effect = LocalEffect(.activation, target: name.hasSuffix(".app") ? String(name.dropLast(4)) : name)
+        guard !effects.wouldReplay(effect) else { return rejectReplay() }
+        let running = Self.isAppCurrentlyRunning(named: canonical)
+        let revision = InputInjector.shared.userInputRevision
+        let result = await SystemToolsEngine.shared.openApp(canonical, excludedAppNames: excluded, privacyShieldEnabled: privacy)
+        guard case .launch(let pid) = result.dispatch else { return nil }
+        let outcome = await LocalEffectProbe.activation(result, revision: revision)
+        guard outcome == .observed, let pid, !Task.isCancelled else { return SingleExecResult(effect, .uncertain) }
+        if !Self.browserAppNames.contains(canonical.lowercased()) { backgroundCDPTabID = nil }
+        if autoFill && !AppState.shared.backgroundModeEnabled {
+            await autoFillOpenedAppWindowIfAppropriate(
+                appName: canonical, pid: pid, revision: revision, excludedApps: excluded,
+                privacyEnabled: privacy, wasAlreadyRunning: running
+            )
+        }
+        let current = LocalEffect.activated(pid, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            && revision == InputInjector.shared.userInputRevision
+        return SingleExecResult(effect, current ? .observed : .uncertain)
+    }
+
+    private func dispatchNavigation(
+        _ url: String, reuse: Bool, privacy: Bool, excluded: Set<String>, journal: Bool = false
+    ) async -> SingleExecResult {
+        let effect = LocalEffect(.navigation, target: LocalEffect.destination(url) ?? url)
+        guard !effects.wouldReplay(effect) else { return rejectReplay() }
+        let state = AppState.shared
+        let background = state.backgroundModeEnabled
+        let port = state.enableBrowserCDP ? state.cdpPort : nil
+        let revision = InputInjector.shared.userInputRevision
+        let result = await SystemToolsEngine.shared.openURL(
+            url, allowTabReuse: reuse, activateBrowser: !background, cdpPort: port
+        )
+        guard case .browser(_, let tabID) = result.dispatch else {
+            return SingleExecResult("Navigation rejected before dispatch.", failed: true)
+        }
+        guard !Task.isCancelled else { return SingleExecResult(effect, .uncertain) }
+        sessionWebTainted = true
+        ScreenVisionEngine.shared.invalidateBufferedFrame()
+        if journal && result.ok {
+            if result.output.hasPrefix("Opened ") { ActionJournal.shared.record(.openedURL(url: url)) }
+            if background && port != nil { await refreshBackgroundPiPThumbnail(tabID: tabID) }
+        }
+        let outcome = await LocalEffectProbe.navigation(
+            url, result: result, background: background, port: port,
+            revision: revision, privacy: privacy, excluded: excluded
+        )
+        return SingleExecResult(effect, outcome, reusedTab: !background && result.output.hasPrefix("Focused existing "))
+    }
+
+    private func rejectReplay() -> SingleExecResult {
+        let message = "That action may already have taken effect. I stopped to avoid repeating it."
+        stopForUnconfirmedAction(taskID: activeTaskID, detail: message)
+        return SingleExecResult(message, failed: true)
+    }
+
+    /// A handled local request must never fall through to model dispatch.
+    private func localReply(_ result: SingleExecResult) -> String {
+        guard !Task.isCancelled else { return "" }
+        ScreenVisionEngine.shared.invalidateBufferedFrame()
+        guard result.failed || result.unconfirmedEffect != nil else { return "" }
+        effects.record(op: "local", failed: result.failed, point: nil, mutatingUI: true,
+                       unconfirmedEffect: result.unconfirmedEffect)
+        return result.detail
+    }
+
+    private func windowShortcut(
+        _ chord: [String], effect: LocalEffect, pid: pid_t, privacy: Bool, excluded: Set<String>
+    ) async -> SingleExecResult {
+        guard !effects.wouldReplay(effect) else { return rejectReplay() }
+        let outcome = await LocalEffectProbe.window(effect, pid: pid, privacy: privacy, excluded: excluded) {
+            InputInjector.shared.pressHotkey(chord)
+        }
+        guard let outcome else { return SingleExecResult("Shortcut not dispatched.", failed: true) }
+        return SingleExecResult(effect, outcome)
+    }
+
+    private func localWindowShortcut(_ key: String, terminal: Bool = false) async -> String {
+        let state = AppState.shared
+        let privacy = state.enablePrivacyShield
+        let excluded = privacy ? state.excludedAppNameSet() : Set<String>()
+        let terminals = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm"]
+        if terminal, !terminals.contains(NSWorkspace.shared.frontmostApplication?.localizedName?.lowercased() ?? "") {
+            guard let launch = await dispatchApp("Terminal", privacy: privacy, excluded: excluded, autoFill: false)
+            else { return localReply(SingleExecResult("Terminal launch blocked.", failed: true)) }
+            if launch.failed || launch.unconfirmedEffect != nil { return localReply(launch) }
+        }
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let chord = ["cmd", key]
+        if let effect = LocalEffect.shortcut(chord) {
+            let result = await windowShortcut(chord, effect: effect, pid: pid, privacy: privacy, excluded: excluded)
+            return localReply(result)
+        }
+        // A tab shortcut has no window-identity postcondition. Keep the
+        // existing guarded dispatch, but only after confirming Terminal.
+        await runTier0KeyAction {
+            guard pid > 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            InputInjector.shared.pressHotkey(chord)
+        }
+        return ""
+    }
+
+    private func arrangeWindow(_ layout: AccessibilityEngine.WindowTileLayout) async -> String {
+        let state = AppState.shared
+        let privacy = state.enablePrivacyShield
+        let excluded = privacy ? state.excludedAppNameSet() : Set<String>()
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let bounds = await activeScreenVisibleTopLeftFrame()
+        let halves = bounds.divided(atDistance: floor(bounds.width / 2), from: .minXEdge)
+        let target: CGRect = switch layout {
+        case .leftHalf: halves.slice
+        case .rightHalf: halves.remainder
+        case .maximize: bounds
+        }
+        let effect = LocalEffect(.layout)
+        let outcome = await LocalEffectProbe.window(effect, pid: pid, privacy: privacy, excluded: excluded, target: target) {
+            AccessibilityEngine.shared.arrangeFrontmostWindow(
+                layout, visibleBoundsTopLeft: bounds, excludedAppNames: excluded, privacyShieldEnabled: privacy
+            )
+        }
+        guard let outcome else { return localReply(SingleExecResult("Window action blocked.", failed: true)) }
+        return localReply(SingleExecResult(effect, outcome))
+    }
+
     /// Final commands only. Validate the exact operation against live state before
     /// sending it to the same URL and key paths used by the other Tier 0 commands.
     private func executeLocalBrowserCommand(_ plan: LocalBrowserCommand, taskID: UUID?) async -> String? {
@@ -3225,28 +3387,16 @@ public final class JarvisOrchestrator {
                 return "Browser excluded by Privacy Shield."
             }
             InteractionTrace.current?.count(.attempted)
-            let result = await SystemToolsEngine.shared.openURL(
-                url.absoluteString,
-                allowTabReuse: plan == .navigate(url) && state.enableShellAndAppleScript,
-                activateBrowser: !state.backgroundModeEnabled,
-                cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
+            let result = await dispatchNavigation(
+                url.absoluteString, reuse: plan == .navigate(url) && state.enableShellAndAppleScript,
+                privacy: privacyOn, excluded: excluded
             )
-            // After dispatch, never hand a possibly completed navigation back to
-            // the model for a second attempt.
-            guard result.ok else {
-                InteractionTrace.current?.outcome(.uncertain)
-                return "Couldn't confirm navigation. Check the browser."
-            }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
             if let taskID, !isTaskStillCurrent(taskID) { return "" }
-            sessionWebTainted = true
-            if let host = url.host?.lowercased() { allowedWebHosts.insert(host) }
-            if case .navigate = plan {
-                recordTier0SessionExchange(command: "Open browser destination", summary: "open_url \(url.absoluteString)")
-            } else {
-                recordTier0SessionExchange(command: "Search \(url.host ?? "website")", summary: "Opened search results")
+            if !result.failed, result.unconfirmedEffect == nil, let host = url.host?.lowercased() {
+                allowedWebHosts.insert(host)
             }
-            return ""
+            recordTier0SessionExchange(command: "Open browser destination", summary: result.detail)
+            return localReply(result)
         case .unrelated, .deferToModel:
             return nil
         }
@@ -3454,6 +3604,7 @@ public final class JarvisOrchestrator {
                     taskID: taskID
                 )
                 if let stepReply = stepFast.reply {
+                    if effects.needsObservation { return (stepReply, nil) }
                     if !stepReply.isEmpty { lastReply = stepReply }
                     continue
                 }
@@ -3465,6 +3616,7 @@ public final class JarvisOrchestrator {
                     untrustedOrigin: untrustedOrigin,
                     expansionDepth: 1
                 )
+                if effects.needsObservation { return ("", nil) }
             }
             return (ranPipeline ? "" : lastReply, nil)
         }
@@ -3560,34 +3712,18 @@ public final class JarvisOrchestrator {
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "down"]) }
             return ("", nil)
         case "next window":
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "`"]) }
-            return ("", nil)
+            return (await localWindowShortcut("`"), nil)
         case "new tab", "open new tab", "open a new tab", "open another tab":
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "t"]) }
             return ("", nil)
         case "new terminal tab", "open new terminal tab", "open a new terminal tab", "open another terminal tab",
              "open a new tab in terminal", "open a new tab in the terminal", "open a new terminal tab in the terminal",
              "open a new terminal tab in this terminal":
-            let terminalNames: Set<String> = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm"]
-            if !terminalNames.contains(frontNameLow) {
-                _ = await SystemToolsEngine.shared.openApp("Terminal", excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-                try? await Task.sleep(nanoseconds: 90_000_000)
-            }
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "t"]) }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await localWindowShortcut("t", terminal: true), nil)
         case "new window", "open new window", "open a new window":
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "n"]) }
-            return ("", nil)
+            return (await localWindowShortcut("n"), nil)
         case "new terminal window", "open new terminal window", "open a new terminal window":
-            let terminalNames: Set<String> = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm"]
-            if !terminalNames.contains(frontNameLow) {
-                _ = await SystemToolsEngine.shared.openApp("Terminal", excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-                try? await Task.sleep(nanoseconds: 90_000_000)
-            }
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "n"]) }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await localWindowShortcut("n", terminal: true), nil)
         case "close tab", "close this tab", "close the tab", "close current tab":
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "w"]) }
             return ("", nil)
@@ -3669,32 +3805,16 @@ public final class JarvisOrchestrator {
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "tab"]) }
             return ("", nil)
         case "minimize", "minimize window", "minimize this window", "minimize app":
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "m"]) }
-            return ("", nil)
+            return (await localWindowShortcut("m"), nil)
         case "hide app", "hide window", "hide this app", "hide this window":
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "h"]) }
             return ("", nil)
         case "tile left", "snap left", "move window left", "window left half":
-            let bounds = await activeScreenVisibleTopLeftFrame()
-            _ = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.arrangeFrontmostWindow(.leftHalf, visibleBoundsTopLeft: bounds, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            }.value
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await arrangeWindow(.leftHalf), nil)
         case "tile right", "snap right", "move window right", "window right half":
-            let bounds = await activeScreenVisibleTopLeftFrame()
-            _ = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.arrangeFrontmostWindow(.rightHalf, visibleBoundsTopLeft: bounds, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            }.value
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await arrangeWindow(.rightHalf), nil)
         case "maximize window", "maximize this window", "fill screen":
-            let bounds = await activeScreenVisibleTopLeftFrame()
-            _ = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.arrangeFrontmostWindow(.maximize, visibleBoundsTopLeft: bounds, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            }.value
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await arrangeWindow(.maximize), nil)
         // Media & Video Control (<1 ms native HID media keys / video player keys, $0)
         case "pause", "play", "resume", "unpause",
              "pause video", "resume video", "play video", "unpause video", "pause the video", "play the video",
@@ -3819,15 +3939,7 @@ public final class JarvisOrchestrator {
 
         // Natural single-step "open a new terminal tab [in the terminal we're in]" phrasing -> instant Cmd+T ($0)!
         if !Self.looksLikeMultiStepGoal(low) && low.contains("new") && low.contains("terminal") && low.contains("tab") {
-            let activeLow = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
-            let terminalNames: Set<String> = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm"]
-            if !terminalNames.contains(activeLow) {
-                _ = await SystemToolsEngine.shared.openApp("Terminal", excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-                try? await Task.sleep(nanoseconds: 90_000_000)
-            }
-            await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "t"]) }
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            return ("", nil)
+            return (await localWindowShortcut("t", terminal: true), nil)
         }
 
         if let scrollPlan = WakeAndSTTManager.parseLiveScroll(from: low, lastDirection: nil, inScrollFlow: false),
@@ -3882,22 +3994,17 @@ public final class JarvisOrchestrator {
                         allowedWebHosts: allowedWebHosts,
                         privacyShieldEnabled: privacyOn
                     ) == nil {
-                        if !untrustedOrigin, let host = URL(string: urlStr)?.host?.lowercased() {
+                        InteractionTrace.current?.count(.attempted)
+                        let res = await dispatchNavigation(
+                            urlStr, reuse: state.enableShellAndAppleScript, privacy: privacyOn, excluded: excludedApps
+                        )
+                        guard !Task.isCancelled else { return ("", nil) }
+                        if !untrustedOrigin, !res.failed, res.unconfirmedEffect == nil,
+                           let host = URL(string: urlStr)?.host?.lowercased() {
                             allowedWebHosts.insert(host)
                         }
-                        InteractionTrace.current?.count(.attempted)
-                        let res = await SystemToolsEngine.shared.openURL(
-                            urlStr,
-                            allowTabReuse: state.enableShellAndAppleScript,
-                            activateBrowser: !state.backgroundModeEnabled,
-                            cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
-                        )
-                        if res.ok {
-                            sessionWebTainted = true
-                            ScreenVisionEngine.shared.invalidateBufferedFrame()
-                            recordTier0SessionExchange(command: raw, summary: "open_url \(urlStr)")
-                            return ("", nil)
-                        }
+                        recordTier0SessionExchange(command: "Open browser destination", summary: res.detail)
+                        return (localReply(res), nil)
                     }
                 }
                 // 2. Installed macOS app match ("open Safari", "open WhatsApp")
@@ -3912,21 +4019,11 @@ public final class JarvisOrchestrator {
                     excludedAppNames: excludedApps,
                     privacyShieldEnabled: privacyOn
                 ) == nil {
-                    let wasAlreadyRunning = Self.isAppCurrentlyRunning(named: canonical)
                     InteractionTrace.current?.count(.attempted)
-                    let res = await SystemToolsEngine.shared.openApp(canonical, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-                    if res.ok {
-                        Task { @MainActor [weak self] in
-                            await self?.autoFillOpenedAppWindowIfAppropriate(
-                                appName: canonical,
-                                excludedApps: excludedApps,
-                                privacyEnabled: privacyOn,
-                                wasAlreadyRunning: wasAlreadyRunning
-                            )
-                        }
-                        ScreenVisionEngine.shared.invalidateBufferedFrame()
-                        recordTier0SessionExchange(command: raw, summary: "open_app \(canonical)")
-                        return ("", nil)
+                    if let res = await dispatchApp(canonical, privacy: privacyOn, excluded: excludedApps) {
+                        guard !Task.isCancelled else { return ("", nil) }
+                        recordTier0SessionExchange(command: raw, summary: res.detail)
+                        return (localReply(res), nil)
                     }
                 }
             }
@@ -4674,7 +4771,7 @@ public final class JarvisOrchestrator {
                 if exec.failed { anyActionFailed = true; InteractionTrace.current?.count(.failedStep) }
                 if exec.roiUnchanged { roiUnchanged = true }
                 if let pt = exec.clickedPoint { lastClickPoint = pt }
-                if !wasWebTainted {
+                if !wasWebTainted && !exec.failed && exec.unconfirmedEffect == nil {
                     if action.op == "open_url", let raw = action.url ?? action.target {
                         let normalized = raw.contains("://") ? raw : "https://\(raw)"
                         if let host = URL(string: normalized)?.host?.lowercased() {
@@ -4688,7 +4785,8 @@ public final class JarvisOrchestrator {
                 results.append("\(action.op): \(exec.detail)")
 
                 orchestrator.effects.record(op: action.op, failed: exec.failed, point: exec.clickedPoint,
-                                            mutatingUI: JarvisOrchestrator.isScreenMutatingOp(action.op))
+                                            mutatingUI: JarvisOrchestrator.isScreenMutatingOp(action.op),
+                                            unconfirmedEffect: exec.unconfirmedEffect)
                 if orchestrator.effects.needsObservation { break }
                 if exec.waitedForROI || TextStep.isEdit(action.op) {
                     pendingSettleNs = 0
@@ -5114,7 +5212,7 @@ public final class JarvisOrchestrator {
             if let pt = exec.clickedPoint {
                 lastClickPoint = pt
             }
-            if !wasWebTainted {
+            if !wasWebTainted && !exec.failed && exec.unconfirmedEffect == nil {
                 if action.op == "open_url", let raw = action.url ?? action.target {
                     let normalized = raw.contains("://") ? raw : "https://\(raw)"
                     if let host = URL(string: normalized)?.host?.lowercased() {
@@ -5127,7 +5225,8 @@ public final class JarvisOrchestrator {
             }
             log.append("\(action.op): \(exec.detail)")
 
-            effects.record(op: action.op, failed: exec.failed, point: exec.clickedPoint, mutatingUI: Self.isScreenMutatingOp(action.op))
+            effects.record(op: action.op, failed: exec.failed, point: exec.clickedPoint,
+                           mutatingUI: Self.isScreenMutatingOp(action.op), unconfirmedEffect: exec.unconfirmedEffect)
             if effects.needsObservation { break }
 
             // Skip settle sleep on the final action of a batch or when ROI verification already waited 90 ms.
@@ -5285,10 +5384,17 @@ public final class JarvisOrchestrator {
 
         case "ax_menu":
             guard let target = a.target ?? a.label, !target.isEmpty else { return SingleExecResult("missing menu target", failed: true) }
-            let r = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.invokeMenuItem(matching: target, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            }.value
-            return SingleExecResult(r.detail, failed: !r.ok)
+            let effect = LocalEffect.menu(target)
+            guard !effects.wouldReplay(effect) else { return rejectReplay() }
+            let outcome = await LocalEffectProbe.window(effect, pid: expectedPID, privacy: privacyOn, excluded: excludedApps) {
+                let result = AccessibilityEngine.shared.invokeMenuItem(
+                    matching: target, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn
+                )
+                guard let matched = result.matchedTitle else { return nil }
+                return result.ok && LocalEffect.menuLeaf(matched) == LocalEffect.menuLeaf(target)
+            }
+            guard let outcome else { return SingleExecResult("Menu action not dispatched.", failed: true) }
+            return SingleExecResult(effect, outcome)
 
         case "type_text", "replace_selection":
             guard let txt = a.text else { return SingleExecResult("missing text", failed: true) }
@@ -5740,6 +5846,9 @@ public final class JarvisOrchestrator {
         case "key", "hotkey":
             guard let first = chord.first, !first.isEmpty else { return SingleExecResult("missing key", failed: true) }
             let isKey = a.op == "key"
+            if let effect = LocalEffect.shortcut(InputInjector.parseChordTokens(chord)) {
+                return await windowShortcut(chord, effect: effect, pid: expectedPID, privacy: privacyOn, excluded: excludedApps)
+            }
             let dependentSubmit = isReturn && effects.edit != nil
             if dependentSubmit { effects.consumeSubmit() }
             let ok = await TextStep.perform {
@@ -5747,46 +5856,20 @@ public final class JarvisOrchestrator {
                 return isKey ? InputInjector.shared.pressKey(first) : InputInjector.shared.pressHotkey(chord)
             }
             if dependentSubmit {
-                return SingleExecResult(ok ? "Return dispatched once; application outcome not verified. Do not retry." : "Return not confirmed.", failed: !ok)
+                return SingleExecResult(LocalEffect(.submit), ok ? .dispatched : .uncertain)
             }
-            return SingleExecResult(ok ? "key \(chord.joined(separator: "+"))" : "unknown key", failed: !ok)
+            return SingleExecResult(ok ? "Key dispatched; application outcome not verified." : "unknown key", failed: !ok)
 
         case "open_app":
             guard let target = a.target else { return SingleExecResult("missing target", failed: true) }
-            let canonical = Self.canonicalAppName(target)
-            let wasAlreadyRunning = Self.isAppCurrentlyRunning(named: canonical)
-            let r = await SystemToolsEngine.shared.openApp(canonical, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-            if r.ok {
-                if !Self.browserAppNames.contains(canonical.lowercased()) {
-                    backgroundCDPTabID = nil
-                }
-                await autoFillOpenedAppWindowIfAppropriate(
-                    appName: canonical,
-                    excludedApps: excludedApps,
-                    privacyEnabled: privacyOn,
-                    wasAlreadyRunning: wasAlreadyRunning
-                )
-            }
-            return SingleExecResult(r.output, failed: !r.ok)
+            return await dispatchApp(Self.canonicalAppName(target), privacy: privacyOn, excluded: excludedApps)
+                ?? SingleExecResult("App launch rejected before dispatch.", failed: true)
 
         case "open_url":
             guard let url = a.url ?? a.target else { return SingleExecResult("missing url", failed: true) }
-            let r = await SystemToolsEngine.shared.openURL(
-                url,
-                allowTabReuse: state.enableShellAndAppleScript,
-                activateBrowser: !state.backgroundModeEnabled,
-                cdpPort: state.enableBrowserCDP ? state.cdpPort : nil
+            return await dispatchNavigation(
+                url, reuse: state.enableShellAndAppleScript, privacy: privacyOn, excluded: excludedApps, journal: true
             )
-            if r.ok {
-                // Only record newly created tabs so Undo never closes an existing focused/reused tab.
-                if r.output.hasPrefix("Opened ") {
-                    ActionJournal.shared.record(.openedURL(url: url))
-                }
-                if state.backgroundModeEnabled && state.enableBrowserCDP {
-                    await refreshBackgroundPiPThumbnail(tabID: nil)
-                }
-            }
-            return SingleExecResult(r.output, failed: !r.ok)
 
         case "clipboard_set":
             guard let txt = a.text else { return SingleExecResult("missing text", failed: true) }
@@ -7554,6 +7637,8 @@ public final class JarvisOrchestrator {
 
     private func autoFillOpenedAppWindowIfAppropriate(
         appName: String,
+        pid: pid_t,
+        revision: UInt64,
         excludedApps: Set<String>,
         privacyEnabled: Bool = true,
         wasAlreadyRunning: Bool = false
@@ -7563,14 +7648,17 @@ public final class JarvisOrchestrator {
         if !wasAlreadyRunning {
             try? await Task.sleep(nanoseconds: 160_000_000)
         }
+        guard !Task.isCancelled else { return }
         let bounds = await activeScreenVisibleTopLeftFrame()
-        _ = await Task.detached(priority: .high) {
-            AccessibilityEngine.shared.fillFrontmostWindowIfCompact(
+        _ = await TextStep.perform {
+            guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  InputInjector.shared.userInputRevision == revision else { return false }
+            return AccessibilityEngine.shared.fillFrontmostWindowIfCompact(
                 visibleBoundsTopLeft: bounds,
                 excludedAppNames: excludedApps,
                 privacyShieldEnabled: privacyEnabled
             )
-        }.value
+        }
     }
 
     public nonisolated static func commandExplicitlyRequestedWatcher(_ command: String) -> Bool {
