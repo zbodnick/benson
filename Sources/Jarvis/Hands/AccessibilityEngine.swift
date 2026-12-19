@@ -1738,18 +1738,19 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// moving the user's physical mouse cursor (used in Background Mode).
     /// Strictly restricted to discrete non-positional controls (buttons/links/tabs/checkboxes) so positional
     /// controls like video progress sliders, text inputs, chat rows, and canvases ALWAYS receive an exact `(x, y)` click!
-    public func backgroundPress(
+    func backgroundPress(
         at globalPoint: CGPoint,
         privacyShieldEnabled: Bool = true,
-        excludedAppNames: Set<String> = []
-    ) -> (ok: Bool, detail: String) {
-        guard isTrusted(prompt: false) else { return (false, "AX not trusted") }
+        excludedAppNames: Set<String> = [],
+        revision: UInt64 = InputInjector.shared.gestureRevision
+    ) -> (ok: Bool, detail: String, allowFallback: Bool) {
+        guard isTrusted(prompt: false) else { return (false, "AX not trusted", false) }
         let sysWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sysWide, 0.15)
         var el: AXUIElement?
         guard AXUIElementCopyElementAtPosition(sysWide, Float(globalPoint.x), Float(globalPoint.y), &el) == .success,
               var hitEl = el else {
-            return (false, "No AX element at point")
+            return (false, "No AX element at point", true)
         }
         var hitPID: pid_t = 0
         AXUIElementGetPid(hitEl, &hitPID)
@@ -1758,19 +1759,19 @@ public final class AccessibilityEngine: @unchecked Sendable {
                   !Self.isPointInsideActiveConfirmationCard(globalPoint),
                   let front = NSWorkspace.shared.frontmostApplication,
                   front.processIdentifier != getpid() else {
-                return (false, "Blocked background AXPress on Benson UI")
+                return (false, "Blocked background AXPress on Benson UI", false)
             }
             let frontAppEl = AXUIElementCreateApplication(front.processIdentifier)
             AXUIElementSetMessagingTimeout(frontAppEl, 0.15)
             var underEl: AXUIElement?
             guard AXUIElementCopyElementAtPosition(frontAppEl, Float(globalPoint.x), Float(globalPoint.y), &underEl) == .success,
                   let underEl else {
-                return (false, "No underlying AX element under overlay")
+                return (false, "No underlying AX element under overlay", false)
             }
             hitEl = underEl
         }
         if let reason = blockedAppReason(for: hitEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
-            return (false, reason)
+            return (false, reason, false)
         }
 
         let positionalOrTextRoles: Set<String> = [
@@ -1786,7 +1787,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(hitEl, 0.12)
         let hitRole = stringAttr(hitEl, kAXRoleAttribute) ?? ""
         if positionalOrTextRoles.contains(hitRole) {
-            return (false, "Positional or text element (\(hitRole)) — use coordinate click")
+            return (false, "Positional or text element (\(hitRole)) — use coordinate click", true)
         }
 
         var current: AXUIElement? = hitEl
@@ -1799,11 +1800,16 @@ public final class AccessibilityEngine: @unchecked Sendable {
             }
             if discretePressableRoles.contains(role), supportsPressAction(node) {
                 if let frame = frameAttr(node), (frame.width > 360 || frame.height > 120) {
-                    return (false, "Large container (\(Int(frame.width))x\(Int(frame.height))) — use coordinate click")
+                    return (false, "Large container (\(Int(frame.width))x\(Int(frame.height))) — use coordinate click", true)
                 }
-                if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
-                    return (true, "Background AXPress at (\(Int(globalPoint.x)),\(Int(globalPoint.y)))")
+                guard !Task.isCancelled, InputInjector.shared.gestureRevision == revision else {
+                    return (false, "Background press interrupted", false)
                 }
+                let result = AXUIElementPerformAction(node, kAXPressAction as CFString)
+                if result == .success {
+                    return (true, "Background AXPress at (\(Int(globalPoint.x)),\(Int(globalPoint.y)))", false)
+                }
+                return (false, "Background press not confirmed", result == .actionUnsupported)
             }
             var parentRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success,
@@ -1814,10 +1820,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 break
             }
         }
-        return (false, "Element does not support safe background AXPress")
+        return (false, "Element does not support safe background AXPress", true)
     }
 
-    /// Press a cached AX element directly (falls back to CGEvent click at its center unless `backgroundOnly == true`).
+    /// Only a known unsupported action permits a pointer fallback. A timeout
+    /// can mean the press was delivered; never turn that into a second click.
     public func press(
         id: Int,
         generation: UInt64? = nil,
@@ -1825,6 +1832,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
+        let revisionAtStart = InputInjector.shared.gestureRevision
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         lock.lock()
         let el = (generation.map { revision.matches($0) } ?? true) ? elementCache[id] : nil
         let snap = snapshotCache[id]
@@ -1834,17 +1843,20 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
             return (false, nil, reason)
         }
+        guard !Task.isCancelled, InputInjector.shared.gestureRevision == revisionAtStart else {
+            return (false, nil, "AX press interrupted")
+        }
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
         if err == .success {
             return (true, snap?.center, "AXPress #\(id)")
         }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
-            if backgroundOnly {
-                InputInjector.shared.clickPreservingCursor(at: pt)
-                return (true, pt, "Background click-and-restore on AX #\(id)")
-            }
-            InputInjector.shared.click(at: pt)
-            return (true, pt, "Clicked center of AX #\(id)")
+        if err == .actionUnsupported, let pt = liveOrCachedCenter(for: el, snap: snap) {
+            let context = InputInjector.GestureContext(pid: pid, revision: revisionAtStart)
+            let result = backgroundOnly
+                ? InputInjector.shared.clickPreservingCursor(at: pt, context: context)
+                : InputInjector.shared.click(at: pt, context: context)
+            guard result == .completed else { return (false, nil, "AX fallback interrupted; do not repeat") }
+            return (true, pt, "Dispatched click on AX #\(id)")
         }
         return (false, nil, "AXPress #\(id) failed (\(err.rawValue))")
     }

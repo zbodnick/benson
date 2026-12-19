@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import CoreGraphics
 import Foundation
@@ -498,6 +499,17 @@ public final class InputInjector: @unchecked Sendable {
         let revision = context?.revision ?? gestureRevision
         let pid = context?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         guard pid > 0 else { return .wrongForeground }
+        // The stdio MCP process has no app delegate to install a tap. Arm it
+        // only on an authorized gesture, never on initialize or read-only tools.
+        if lifecycleLock.withLock({ eventTap == nil }) {
+            guard !Task.isCancelled, AXIsProcessTrusted() else { return .unavailable }
+            startHardwareMonitor()
+            let deadline = ContinuousClock.now + .milliseconds(100)
+            while lifecycleLock.withLock({ isStartingTap }) {
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return .unavailable }
+                usleep(1_000)
+            }
+        }
         guard let tap = lifecycleLock.withLock({ eventTap }),
               let generation = tapState.withLock({ state -> UInt64? in
                   guard !state.gestureActive else { return nil }

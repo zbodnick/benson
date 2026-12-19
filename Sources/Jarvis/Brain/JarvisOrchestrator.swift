@@ -4127,6 +4127,8 @@ public final class JarvisOrchestrator {
                             }
                             return ("", nil)
                         }
+                        if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: res.detail) }
+                        return (nil, nil)
                     }
 
                     // 2. Fast local OCR BEFORE decision-model round-trip (~10–30 ms vs ~150 ms)
@@ -4164,6 +4166,8 @@ public final class JarvisOrchestrator {
                                 }
                                 return ("", nil)
                             }
+                            if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: res.detail) }
+                            return (nil, nil)
                         }
                     }
 
@@ -5339,7 +5343,7 @@ public final class JarvisOrchestrator {
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
             }
-            return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
+            return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok, interruptedGesture: !r.ok)
 
         case "ax_set_value":
             guard let id = a.id, let text = a.text, let observation, AccessibilityEngine.shared.isCurrent(observation),
@@ -7385,12 +7389,14 @@ public final class JarvisOrchestrator {
                     AccessibilityEngine.shared.backgroundPress(
                         at: pt,
                         privacyShieldEnabled: privacyShieldEnabled,
-                        excludedAppNames: excludedAppNames
+                        excludedAppNames: excludedAppNames,
+                        revision: context.revision
                     )
                 }.value
                 if ax.ok {
                     return displayCoords != nil ? "Background AXPress at \(coords)" : ax.detail
                 }
+                guard ax.allowFallback else { return nil }
             }
             let outcome = await InputInjector.performGesture {
                 $0.clickPreservingCursor(at: pt, clickCount: clickCount, rightButton: rightButton, context: context)
