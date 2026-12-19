@@ -81,7 +81,16 @@ struct TextReadback {
             guard range.location >= 0, range.location != NSNotFound, range.length >= 0,
                   range.length <= Int.max - range.location else { return nil }
             if let bound = length ?? count, NSMaxRange(range) > bound { return nil }
-            if let value, Range(range, in: value) == nil { return nil }
+            if let value {
+                // Darwin Foundation can accept a zero-width NSRange between
+                // surrogate halves. Validate both UTF-16 endpoints explicitly.
+                let units = value.utf16
+                for offset in [range.location, NSMaxRange(range)] where offset < units.count {
+                    let index = units.index(units.startIndex, offsetBy: offset)
+                    guard !(0xDC00...0xDFFF).contains(units[index]) else { return nil }
+                }
+                guard Range(range, in: value) != nil else { return nil }
+            }
         }
         self.value = value
         self.selection = selection
