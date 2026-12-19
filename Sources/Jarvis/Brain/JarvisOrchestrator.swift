@@ -1260,17 +1260,25 @@ public final class JarvisOrchestrator {
                     self.activeStreamRunner = nil
                 }
             }
-            await InteractionTrace.$current.withValue(trace) {
-                await self.runCommandPipeline(
-                    trimmed,
-                    taskID: taskID,
-                    fromOpenSession: fromOpenSession,
-                    untrustedOrigin: untrustedOrigin,
-                    commandWAV: commandWAV,
-                    matchingDraft: matchingDraft,
-                    preparation: pendingWarmPerception,
-                    shouldSettleScroll: recentlyScrolled
-                )
+            // Ownership moved out of speculativeDraft/warmPerception above.
+            // These unstructured tasks don't inherit cancellation from activeTask.
+            await withTaskCancellationHandler {
+                guard self.isTaskStillCurrent(taskID) else { return }
+                await InteractionTrace.$current.withValue(trace) {
+                    await self.runCommandPipeline(
+                        trimmed,
+                        taskID: taskID,
+                        fromOpenSession: fromOpenSession,
+                        untrustedOrigin: untrustedOrigin,
+                        commandWAV: commandWAV,
+                        matchingDraft: matchingDraft,
+                        preparation: pendingWarmPerception,
+                        shouldSettleScroll: recentlyScrolled
+                    )
+                }
+            } onCancel: {
+                matchingDraft?.cancel()
+                pendingWarmPerception?.cancel()
             }
         }
     }
@@ -1486,12 +1494,8 @@ public final class JarvisOrchestrator {
         activeTask?.cancel()
         activeTask = nil
         SafetyGate.shared.resolveConfirmation(approved: false)
-        if let runner = activeStreamRunner {
-            activeStreamRunner = nil
-            Task { @MainActor in
-                await runner.cancelAndStop()
-            }
-        }
+        activeStreamRunner?.cancel()
+        activeStreamRunner = nil
         dictation.cancel()
         InputInjector.shared.setAgentActing(false)
     }
@@ -3167,9 +3171,10 @@ public final class JarvisOrchestrator {
         }
         ScreenVisionEngine.shared.invalidateBufferedFrame()
         InteractionTrace.current?.count(.attempted)
-        await Task.detached(priority: .high) {
+        await TextStep.perform {
+            guard !Task.isCancelled else { return }
             block()
-        }.value
+        }
     }
 
     /// Final commands only. Validate the exact operation against live state before
@@ -4377,15 +4382,21 @@ public final class JarvisOrchestrator {
             }
         }
 
-        func cancelAndStop() async {
+        func cancel() {
             haltedForPostStream = true
             continuation.finish()
             drainTask?.cancel()
+        }
+
+        func cancelAndStop() async {
+            cancel()
             if let t = drainTask {
                 await t.value
                 drainTask = nil
             }
-            InputInjector.shared.setAgentActing(false)
+            if orchestrator.activeTaskID == taskID {
+                InputInjector.shared.setAgentActing(false)
+            }
         }
 
         private func drainLoop(stream: AsyncStream<ActionStep>) async {
