@@ -7,6 +7,13 @@ struct ExpectedEffects<Receipt> {
     private(set) var edit: Receipt?
     private(set) var needsObservation = false
     private(set) var submitted = false
+    private var unconfirmed = Set<LocalEffect>()
+
+    /// A fresh desktop permits a new plan, not replay of a possibly accepted
+    /// mutation. This set lives only for the current command.
+    func wouldReplay(_ effect: LocalEffect) -> Bool {
+        unconfirmed.contains(effect)
+    }
 
     mutating func observedDesktop() {
         // A new screen can supersede a missed click. It cannot prove the edit
@@ -19,6 +26,7 @@ struct ExpectedEffects<Receipt> {
         edit = receipt
         focusPoint = nil
         submitted = false
+        unconfirmed.remove(LocalEffect(.submit))
     }
 
     mutating func consumeSubmit() {
@@ -47,7 +55,12 @@ struct ExpectedEffects<Receipt> {
         return searchField && ["search ", "google ", "look up "].contains(where: text.hasPrefix)
     }
 
-    mutating func record(op: String, failed: Bool, point: CGPoint?, mutatingUI: Bool) {
+    mutating func record(op: String, failed: Bool, point: CGPoint?, mutatingUI: Bool,
+                         unconfirmedEffect: LocalEffect? = nil) {
+        if let unconfirmedEffect {
+            unconfirmed.insert(unconfirmedEffect)
+            needsObservation = true
+        }
         if failed {
             needsObservation = true
             focusPoint = nil

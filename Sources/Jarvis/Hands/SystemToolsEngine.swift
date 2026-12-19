@@ -4,6 +4,12 @@ import Foundation
 public struct ToolExecResult: Sendable {
     public let ok: Bool
     public let output: String
+    // Process-local dispatch metadata, never inferred from human-readable output.
+    enum Dispatch: Sendable {
+        case launch(pid_t?)
+        case browser(name: String, tabID: String?)
+    }
+    var dispatch: Dispatch? = nil
 }
 
 private final class SendableBox<T>: @unchecked Sendable {
@@ -349,8 +355,9 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
         }
     }
 
-    func openNewTabInExistingWindow(browser: String, targetURL: String, activateBrowser: Bool) async -> Bool {
-        guard let kind = BrowserKind(rawValue: browser) else { return false }
+    // nil = no mutation attempted; false = may have opened before an AppleEvent error.
+    func openNewTabInExistingWindow(browser: String, targetURL: String, activateBrowser: Bool) async -> Bool? {
+        guard let kind = BrowserKind(rawValue: browser) else { return nil }
         return await withCheckedContinuation { cont in
             queue.async {
                 let makeTabBody: String
@@ -422,7 +429,7 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
                 end openinexisting
                 """
                 guard let script = self.compiledScript(cacheKey: "newtab:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: false)
+                    cont.resume(returning: nil)
                     return
                 }
                 let out = self.invokeSubroutine(
@@ -433,7 +440,7 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
                         NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
                     ]
                 )
-                cont.resume(returning: out?.stringValue == "OPENED_IN_EXISTING")
+                cont.resume(returning: out?.stringValue == "NO_WINDOW" ? nil : out?.stringValue == "OPENED_IN_EXISTING")
             }
         }
     }
@@ -620,11 +627,11 @@ public actor SystemToolsEngine {
         await withCheckedContinuation { cont in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, error in
                 if let error {
-                    cont.resume(returning: ToolExecResult(ok: false, output: "Could not open \(displayName): \(error.localizedDescription)"))
+                    cont.resume(returning: ToolExecResult(ok: false, output: "Could not open \(displayName): \(error.localizedDescription)", dispatch: .launch(nil)))
                 } else {
-                    cont.resume(returning: ToolExecResult(ok: true, output: "Opened \(displayName)"))
+                    cont.resume(returning: ToolExecResult(ok: true, output: "Opened \(displayName)", dispatch: .launch(app?.processIdentifier)))
                 }
             }
         }
@@ -736,6 +743,8 @@ public actor SystemToolsEngine {
         }
 
         let browser = Self.preferredBrowserName()
+        let uncertain = ToolExecResult(ok: false, output: "Navigation not confirmed; do not retry.",
+                                       dispatch: .browser(name: browser, tabID: nil))
         if let rawHost = url.host?.lowercased(), !rawHost.isEmpty {
             let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
             let isRootNav = (url.path.isEmpty || url.path == "/") && url.query == nil && url.fragment == nil
@@ -743,19 +752,24 @@ public actor SystemToolsEngine {
             // Fast-path 1: Instant loopback CDP tab activation & navigation (both root and non-root paths,
             // independent of the AppleScript toggle), activating whichever browser actually serves `cdpPort`.
             if let port = cdpPort {
-                if let outcome = await activateOrNavigateCDPTab(
+                let outcome = await activateOrNavigateCDPTab(
                     matchingHost: cleanHost,
                     targetURL: normalized,
                     keepExistingPathIfRoot: isRootNav,
                     port: port,
                     fallbackBrowserName: browser,
                     activateBrowser: activateBrowser
-                ) {
+                )
+                switch outcome {
+                case .miss: break
+                case .uncertain: return uncertain
+                case .dispatched(let navigated, let name, let tabID):
                     return ToolExecResult(
                         ok: true,
-                        output: outcome.navigated
-                            ? "Navigated existing \(cleanHost) tab to \(normalized) in \(outcome.browserName)"
-                            : "Focused existing \(cleanHost) tab in \(outcome.browserName) (reused, no duplicate tab)"
+                        output: navigated
+                            ? "Navigated existing \(cleanHost) tab to \(normalized) in \(name)"
+                            : "Focused existing \(cleanHost) tab in \(name) (reused, no duplicate tab)",
+                        dispatch: .browser(name: name, tabID: tabID)
                     )
                 }
             }
@@ -789,35 +803,42 @@ public actor SystemToolsEngine {
                     keepExistingPathIfRoot: isRootNav,
                     activateBrowser: activateBrowser
                 )
+                if reuseResult == .uncertain { return uncertain }
                 if reuseResult == .focusedOrNavigatedSameHost {
                     return ToolExecResult(
                         ok: true,
                         output: isRootNav
                             ? "Focused existing \(cleanHost) tab in \(browser) (reused, no duplicate tab)"
-                            : "Navigated existing \(cleanHost) tab to \(normalized) in \(browser)"
+                            : "Navigated existing \(cleanHost) tab to \(normalized) in \(browser)",
+                        dispatch: .browser(name: browser, tabID: nil)
                     )
                 } else if reuseResult == .replacedDisposableTab {
                     return ToolExecResult(
                         ok: true,
-                        output: "Navigated active search/new tab to \(normalized) in \(browser) (no extra tab)"
+                        output: "Navigated active search/new tab to \(normalized) in \(browser) (no extra tab)",
+                        dispatch: .browser(name: browser, tabID: nil)
                     )
                 }
                 // Always open a new tab inside the existing browser window instead of letting NSWorkspace spawn a 2nd window!
-                if await PrecompiledBrowserAppleScriptRunner.shared.openNewTabInExistingWindow(
+                if reuseResult != .unavailable,
+                   let opened = await PrecompiledBrowserAppleScriptRunner.shared.openNewTabInExistingWindow(
                     browser: browser,
                     targetURL: normalized,
                     activateBrowser: activateBrowser
                 ) {
+                    guard opened else { return uncertain }
                     return ToolExecResult(
                         ok: true,
-                        output: "Opened \(normalized) in existing \(browser) window"
+                        output: "Opened \(normalized) in existing \(browser) window",
+                        dispatch: .browser(name: browser, tabID: nil)
                     )
                 }
             }
         }
 
         let ok = await Self.openURLWithConfiguration(url, activates: activateBrowser, preferredBrowser: browser)
-        return ToolExecResult(ok: ok, output: ok ? "Opened \(normalized)" : "Failed to open \(normalized)")
+        return ToolExecResult(ok: ok, output: ok ? "Opened \(normalized)" : "Failed to open \(normalized)",
+                              dispatch: .browser(name: browser, tabID: nil))
     }
 
     /// Gracefully terminates a running macOS app (<5 ms, $0) via `NSRunningApplication.terminate()`,
@@ -993,6 +1014,11 @@ public actor SystemToolsEngine {
         return finalName
     }
 
+    private enum CDPDispatch {
+        case miss, uncertain
+        case dispatched(Bool, String, String)
+    }
+
     private func activateOrNavigateCDPTab(
         matchingHost cleanHost: String,
         targetURL: String,
@@ -1000,13 +1026,13 @@ public actor SystemToolsEngine {
         port: Int,
         fallbackBrowserName: String,
         activateBrowser: Bool
-    ) async -> (navigated: Bool, browserName: String)? {
+    ) async -> CDPDispatch {
         let safePort = Self.clampedPort(port)
         let tabs = await listCDPTabs(port: safePort)
         guard let match = tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: cleanHost) }),
               Self.isValidCDPTabID(match.id),
               let activateURL = URL(string: "http://127.0.0.1:\(safePort)/json/activate/\(match.id)") else {
-            return nil
+            return .miss
         }
 
         let needsNavigate = !keepExistingPathIfRoot && match.url != targetURL
@@ -1019,25 +1045,28 @@ public actor SystemToolsEngine {
                 tabID: match.id,
                 timeoutSeconds: 2.5
             )
-            guard navResp.ok else { return nil }
+            guard navResp.ok, !Task.isCancelled, let response = navResp.rawJSON?["result"] as? [String: Any],
+                  response["errorText"] == nil else { return .uncertain }
             didNavigate = true
         }
 
         do {
             let (_, resp) = try await session.data(from: activateURL)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return .uncertain }
             let servingBrowser = await resolveCDPBrowserName(port: safePort, fallback: fallbackBrowserName)
             if activateBrowser {
                 Self.activateRunningBrowser(named: servingBrowser)
             }
-            return (didNavigate, servingBrowser)
+            return .dispatched(didNavigate, servingBrowser, match.id)
         } catch {
-            return nil
+            return .uncertain
         }
     }
 
     private enum TabReuseOutcome: Sendable {
         case miss
+        case unavailable
+        case uncertain
         case focusedOrNavigatedSameHost
         case replacedDisposableTab
     }
@@ -1086,10 +1115,9 @@ public actor SystemToolsEngine {
     ) async -> TabReuseOutcome {
         // Bulk 1-IPC `URL of every tab of every window` via precompiled NSAppleScript on serial queue,
         // pure-Swift exact hostname boundary matching, then O(1) out-of-band AppleEvent subroutine call!
-        guard let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser),
-              !snap.windows.isEmpty else {
-            return .miss
-        }
+        guard let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser)
+        else { return .unavailable }
+        guard !snap.windows.isEmpty else { return .miss }
 
         // 1. Always check the FRONT window (window 1) first so multi-window users stay in the window they're looking at!
         if let frontTabs = snap.windows.first {
@@ -1103,7 +1131,7 @@ public actor SystemToolsEngine {
                         keepPath: keepExistingPathIfRoot,
                         activateBrowser: activateBrowser
                     )
-                    return ok ? .focusedOrNavigatedSameHost : .miss
+                    return ok ? .focusedOrNavigatedSameHost : .uncertain
                 }
             }
         }
@@ -1116,7 +1144,7 @@ public actor SystemToolsEngine {
                 targetURL: targetURL,
                 activateBrowser: activateBrowser
             )
-            return ok ? .replacedDisposableTab : .miss
+            return ok ? .replacedDisposableTab : .uncertain
         }
 
         // 3. If the user is ALREADY actively inside this browser, stay in their front window (open a new tab there
@@ -1138,7 +1166,7 @@ public actor SystemToolsEngine {
                         keepPath: keepExistingPathIfRoot,
                         activateBrowser: activateBrowser
                     )
-                    return ok ? .focusedOrNavigatedSameHost : .miss
+                    return ok ? .focusedOrNavigatedSameHost : .uncertain
                 }
             }
         }
@@ -1755,6 +1783,9 @@ public actor SystemToolsEngine {
         }
 
         // Fast-path: reuse cached WebSocket target metadata for an explicit `tabID` without an extra `/json` GET.
+        // A lost navigation reply must not cause reconnect/replay or fallback
+        // to a different tab. Only discovery, before dispatch, may miss.
+        let navigating = method == "Page.navigate"
         if let tabID, !tabID.isEmpty,
            let pooled = cdpSocketPool[CDPPoolKey(port: safePort, tabID: tabID)],
            pooled.task.state == .running,
@@ -1766,11 +1797,13 @@ public actor SystemToolsEngine {
                 payloadString: str,
                 expectedID: reqID,
                 timeoutSeconds: timeoutSeconds,
-                maxOutputChars: 6_000_000
+                maxOutputChars: 6_000_000,
+                allowReconnectRetry: !navigating
             ) {
                 let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 return (res.ok, json, String(res.output.prefix(3000)), pooled.tab)
             }
+            if navigating { return (false, nil, "Navigation not confirmed", pooled.tab) }
         }
 
         let tabs = await listCDPTabs(port: safePort)
@@ -1781,7 +1814,7 @@ public actor SystemToolsEngine {
            }) {
             targetTab = matched
         } else {
-            targetTab = Self.selectBestCDPTab(from: tabs, expectedPort: safePort, preferredTitle: preferredWindowTitle)
+            targetTab = navigating ? nil : Self.selectBestCDPTab(from: tabs, expectedPort: safePort, preferredTitle: preferredWindowTitle)
         }
         guard let tab = targetTab,
               let wsRaw = tab.webSocketDebuggerUrl,
@@ -1798,7 +1831,8 @@ public actor SystemToolsEngine {
             payloadString: str,
             expectedID: reqID,
             timeoutSeconds: timeoutSeconds,
-            maxOutputChars: 6_000_000
+            maxOutputChars: 6_000_000,
+            allowReconnectRetry: !navigating
         ) else {
             return (false, nil, "CDP command failed", tab)
         }
