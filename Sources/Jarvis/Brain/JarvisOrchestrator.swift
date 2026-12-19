@@ -1753,6 +1753,11 @@ public final class JarvisOrchestrator {
                     InteractionTrace.current?.count(.preparedPlan)
                     InteractionTrace.current?.count(.reusedAX)
                     if perception.frame != nil { InteractionTrace.current?.count(.reusedFrame) }
+                    // Promotion can release buffered steps before the provider finishes.
+                    // Apply the same policy as a fresh observation before that first step.
+                    if Self.untrustedContentApps.contains(perception.desktop.appName.lowercased()) || perception.cdpInfo != nil {
+                        sessionWebTainted = true
+                    }
                     let allowDraftStreaming = !fromOpenSession || draft.policy.jevKey != nil
                     var draftStreamRunner: LiveStreamBatchRunner? = nil
                     if allowDraftStreaming {
@@ -1811,9 +1816,6 @@ public final class JarvisOrchestrator {
                 frame = perception.frame
                 llmResult = draft.llmResult
                 state.lastRedactionCount = frame?.redactedCount ?? 0
-                if Self.untrustedContentApps.contains(desktop.appName.lowercased()) || cdpInfo != nil {
-                    sessionWebTainted = true
-                }
                 lastFrame = frame
                 if let frame {
                     previousScreenHash = frame.dHash
