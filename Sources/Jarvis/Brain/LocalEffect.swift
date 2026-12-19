@@ -126,7 +126,9 @@ enum EffectOutcome: Sendable {
         budget: Duration = .milliseconds(300), interval: Duration = .milliseconds(25),
         probe: () async -> Probe
     ) async -> Self {
-        let deadline = ContinuousClock.now + budget
+        let start = ContinuousClock.now
+        defer { InteractionTrace.current?.record(.verification, since: start) }
+        let deadline = start + budget
         while !Task.isCancelled && ContinuousClock.now < deadline {
             let result = await probe()
             guard !Task.isCancelled, ContinuousClock.now < deadline else { return .uncertain }

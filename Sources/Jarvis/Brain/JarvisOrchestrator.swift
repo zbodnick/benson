@@ -107,6 +107,12 @@ private struct SingleExecResult: Sendable {
     }
 
     init(_ effect: LocalEffect, _ outcome: EffectOutcome, reusedTab: Bool = false) {
+        if outcome == .observed {
+            InteractionTrace.current?.count(.observedEffect)
+        } else {
+            InteractionTrace.current?.count(.uncertainEffect)
+            InteractionTrace.current?.outcome(.uncertain)
+        }
         let prefix = reusedTab && outcome == .observed ? "Focused existing tab. " : ""
         self.init(prefix + outcome.detail(for: effect), unconfirmedEffect: outcome.unconfirmed(effect))
     }
@@ -3298,6 +3304,7 @@ public final class JarvisOrchestrator {
         let excluded = privacy ? state.excludedAppNameSet() : Set<String>()
         let terminals = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm"]
         if terminal, !terminals.contains(NSWorkspace.shared.frontmostApplication?.localizedName?.lowercased() ?? "") {
+            InteractionTrace.current?.count(.attempted)
             guard let launch = await dispatchApp("Terminal", privacy: privacy, excluded: excluded, autoFill: false)
             else { return localReply(SingleExecResult("Terminal launch blocked.", failed: true)) }
             if launch.failed || launch.unconfirmedEffect != nil { return localReply(launch) }
@@ -3305,6 +3312,7 @@ public final class JarvisOrchestrator {
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let chord = ["cmd", key]
         if let effect = LocalEffect.shortcut(chord) {
+            InteractionTrace.current?.count(.attempted)
             let result = await windowShortcut(chord, effect: effect, pid: pid, privacy: privacy, excluded: excluded)
             return localReply(result)
         }
@@ -3330,6 +3338,8 @@ public final class JarvisOrchestrator {
         case .maximize: bounds
         }
         let effect = LocalEffect(.layout)
+        guard !effects.wouldReplay(effect) else { return localReply(rejectReplay()) }
+        InteractionTrace.current?.count(.attempted)
         let outcome = await LocalEffectProbe.window(effect, pid: pid, privacy: privacy, excluded: excluded, target: target) {
             AccessibilityEngine.shared.arrangeFrontmostWindow(
                 layout, visibleBoundsTopLeft: bounds, excludedAppNames: excluded, privacyShieldEnabled: privacy
