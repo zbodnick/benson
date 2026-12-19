@@ -12,7 +12,7 @@ private final class DesktopAXSource: @unchecked Sendable {
     let observer: AXObserver
 
     init?(pid: pid_t) {
-        guard AXIsProcessTrusted(), !InputInjector.shared.isSecureInputActive(),
+        guard !Task.isCancelled, AXIsProcessTrusted(), !InputInjector.shared.isSecureInputActive(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         var created: AXObserver?
         guard AXObserverCreate(pid, { _, _, _, _ in
@@ -24,7 +24,8 @@ private final class DesktopAXSource: @unchecked Sendable {
                      kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
                      kAXUIElementDestroyedNotification, kAXTitleChangedNotification,
                      kAXValueChangedNotification, kAXSelectedTextChangedNotification, kAXLayoutChangedNotification] {
-            guard AXObserverAddNotification(created, app, name as CFString, nil) == .success else { return nil }
+            guard !Task.isCancelled,
+                  AXObserverAddNotification(created, app, name as CFString, nil) == .success else { return nil }
         }
         observer = created
     }
@@ -71,7 +72,9 @@ final class DesktopAwareness {
         let pid = context.pid
         if registration?.pid != pid || registration?.workspace != workspace {
             detach()
-            let source = await Task.detached(priority: .userInitiated) { DesktopAXSource(pid: pid) }.value
+            let source = await DesktopRegistration.arm(until: .now + .milliseconds(4)) {
+                DesktopAXSource(pid: pid)
+            }
             guard !Task.isCancelled, workspace == desktopChanges.current.workspace else { return nil }
             registration = (pid, workspace, source)
             if let source {

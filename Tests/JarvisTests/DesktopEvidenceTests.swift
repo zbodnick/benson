@@ -32,11 +32,13 @@ private final class SimulatedDesktop {
         )
     }
 
-    func walk() {
+    func walk(during: () -> Void = {}) {
         walks += 1
         let generation = handles.begin()
+        let start = sample()
+        during()
         XCTAssertTrue(handles.publish(generation))
-        candidate = sample().map { ($0, generation) }
+        candidate = start?.completingCapture(at: sample()).map { ($0, generation) }
     }
 
     func followUp(
@@ -55,7 +57,7 @@ private final class SimulatedDesktop {
            }) {
             return
         }
-        walk()
+        if !Task.isCancelled { walk() }
     }
 }
 
@@ -77,6 +79,45 @@ final class DesktopEvidenceTests: XCTestCase {
         await d.followUp()
         XCTAssertEqual(d.walks, 2)
         XCTAssertEqual(d.probes, 1)
+    }
+
+    func testIdleDuringCaptureIsNotEvidenceAfterwardAndDoesNotResetTTL() async {
+        let d = SimulatedDesktop()
+        d.walk { d.idleSequence += 1 }
+        await d.followUp()
+        XCTAssertEqual(d.walks, 2)
+        XCTAssertEqual(d.probes, 0)
+
+        let slow = SimulatedDesktop()
+        slow.walk { slow.age = 800 }
+        slow.age = 1200
+        slow.idleSequence += 1
+        await slow.followUp()
+        XCTAssertEqual(slow.walks, 2)
+
+        let changed = SimulatedDesktop()
+        changed.walk { changed.frame += 1 }
+        XCTAssertNil(changed.candidate)
+    }
+
+    func testOnlyRegistrationCompletedWithinBudgetCanAttach() async {
+        let ready = await DesktopRegistration.arm(until: .now + .seconds(30)) { 7 }
+        XCTAssertEqual(ready, 7)
+        let expired = await DesktopRegistration.arm(until: .now) {
+            XCTFail("Expired registration should not start")
+            return 8
+        }
+        XCTAssertNil(expired)
+
+        // No timing assertions: the worker cannot finish before we release
+        // it, and its result must never be returned to the observer owner.
+        let release = PredictionReadiness()
+        let late = await DesktopRegistration.arm(until: .now + .milliseconds(4)) {
+            _ = await release.wait(until: .now + .seconds(30))
+            return 9
+        }
+        release.finish()
+        XCTAssertNil(late)
     }
 
     func testWorkspaceAndFocusRoundTripsInvalidateEvenAfterIdenticalPixels() async {
@@ -123,11 +164,15 @@ final class DesktopEvidenceTests: XCTestCase {
 
         let cancelled = stationary()
         let task = Task { @MainActor in
-            await cancelled.followUp { withUnsafeCurrentTask { $0?.cancel() } }
+            let evidence = cancelled.sample()!
+            cancelled.idleSequence += 1
+            return await evidence.permitsReuse(sample: cancelled.sample) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return true
+            }
         }
-        await task.value
-        XCTAssertEqual(cancelled.probes, 1)
-        XCTAssertEqual(cancelled.walks, 2)
+        let reused = await task.value
+        XCTAssertFalse(reused)
     }
 
     func testMutatingOrUnknownOperationsOnEitherPathBlockReuse() async {

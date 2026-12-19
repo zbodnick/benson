@@ -1,5 +1,27 @@
 import Foundation
 
+/// AX registration is optional. Don't join a blocked IPC when the deadline
+/// wins: only a completed source can be returned to the main run loop.
+enum DesktopRegistration {
+    static func arm<Source: Sendable>(
+        until deadline: ContinuousClock.Instant,
+        _ operation: @escaping @Sendable () async -> Source?
+    ) async -> Source? {
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+        let ready = PredictionReadiness()
+        let worker = Task.detached(priority: .userInitiated) {
+            defer { ready.finish() }
+            return await operation()
+        }
+        guard await ready.wait(until: deadline) else {
+            worker.cancel()
+            return nil
+        }
+        let source = await worker.value
+        return !Task.isCancelled && ContinuousClock.now < deadline ? source : nil
+    }
+}
+
 /// Notifications may arrive on different queues. Never retain their payloads.
 /// A workspace transition also revokes the observer registration (PID reuse).
 final class DesktopChanges: @unchecked Sendable {
@@ -24,11 +46,6 @@ struct DesktopFrameEvidence: Sendable {
     let idleSequence: UInt64
     let invalidatedAt: Double
     let idle: Bool
-
-    func confirms(_ earlier: Self) -> Bool {
-        idle && sequence != 0 && sequence == earlier.sequence
-            && idleSequence > earlier.idleSequence && invalidatedAt == earlier.invalidatedAt
-    }
 }
 
 /// A single observation boundary, sampled before a fresh walk and again on
@@ -40,11 +57,23 @@ struct DesktopEvidence: Sendable {
     let input: UInt64
     let frame: DesktopFrameEvidence
 
-    private func unchanged(_ current: Self?) -> Bool {
-        guard let current else { return false }
-        return current.taskID == taskID && current.changes == changes && current.input == input
+    private func continuous(through current: Self) -> Bool {
+        current.taskID == taskID && current.changes == changes && current.input == input
             && current.instant >= instant && current.instant < instant + .milliseconds(1200)
-            && current.frame.confirms(frame)
+            && frame.sequence != 0 && current.frame.sequence == frame.sequence
+            && current.frame.invalidatedAt == frame.invalidatedAt
+    }
+
+    /// Require a later idle event than the *end* of the walk, while charging
+    /// the walk itself against the original deadline.
+    func completingCapture(at end: Self?) -> Self? {
+        guard let end, continuous(through: end), end.frame.idleSequence >= frame.idleSequence else { return nil }
+        return Self(taskID: taskID, instant: instant, changes: changes, input: input, frame: end.frame)
+    }
+
+    private func unchanged(_ current: Self?) -> Bool {
+        guard let current, continuous(through: current) else { return false }
+        return current.frame.idle && current.frame.idleSequence > frame.idleSequence
     }
 
     /// A change while waiting on AX must also revoke a hit. The sampler

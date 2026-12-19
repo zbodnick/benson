@@ -2071,7 +2071,8 @@ public final class JarvisOrchestrator {
                 async let desktopTask: (DesktopContextSnapshot, DesktopEvidence?) = {
                     if let capturedWarmDesktop { return (capturedWarmDesktop, nil) }
                     var evidence: DesktopEvidence?
-                    if let context = observationContext, context.pid == frontPID,
+                    if let context = observationContext, context.pid == frontPID, context.cdpPort == nil,
+                       context.appName == frontName,
                        context.privacyEnabled == privacyEnabled, context.excludedApps == excludedApps {
                         evidence = await awareness.begin(taskID: taskID, context: context)
                     }
@@ -2215,8 +2216,10 @@ public final class JarvisOrchestrator {
                 if let evidence, let context = observationContext, frame == nil, cdpInfo == nil,
                    desktop.pid == context.pid, desktop.bundleID == context.bundleID,
                    desktop.appName == context.appName, desktop.focusStamp?.inputRevision == evidence.input,
-                   desktop.elements.count <= 64, !desktop.isVisuallyOpaque, desktop.secureFieldRects.isEmpty {
-                    stationary = StationaryDesktop(desktop: desktop, context: context, cursor: cursorPt, evidence: evidence)
+                   desktop.elements.count <= 64, !desktop.isVisuallyOpaque, desktop.secureFieldRects.isEmpty,
+                   context == predictionContext(), AccessibilityEngine.shared.isCurrent(desktop),
+                   let completed = evidence.completingCapture(at: awareness.sample(taskID: taskID, context: context)) {
+                    stationary = StationaryDesktop(desktop: desktop, context: context, cursor: cursorPt, evidence: completed)
                 }
 
                 let prevWebTainted = sessionWebTainted
@@ -2661,6 +2664,7 @@ public final class JarvisOrchestrator {
                 if modelChanges || effortChanges {
                     if didStreamSay { state.dismissReply() }
                     forceDeep = true
+                    lastTurnEligibleForUnchangedSkip = false
                     lastStepResults = ["Escalated to deeper reasoning model."]
                     continue
                 } else {
