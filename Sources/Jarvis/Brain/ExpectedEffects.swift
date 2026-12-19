@@ -38,8 +38,10 @@ struct ExpectedEffects<Receipt> {
     /// A word such as “send” inside the dictated body is not authorization.
     static func explicitSubmit(_ command: String, searchField: Bool) -> Bool {
         let text = command.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.contains("\n"),
-              !["don't", "don’t", "do not", "draft", "instead", "cancel", "actually"].contains(where: text.contains)
+        let negations: Set<Substring> = ["no", "not", "never", "without", "dont", "don"]
+        guard !text.contains(where: \.isNewline),
+              negations.isDisjoint(with: text.split(whereSeparator: { !$0.isLetter })),
+              !["draft", "instead", "cancel", "actually"].contains(where: text.contains)
         else { return false }
         if text == "press enter" || text == "press return" { return true }
         return searchField && ["search ", "google ", "look up "].contains(where: text.hasPrefix)

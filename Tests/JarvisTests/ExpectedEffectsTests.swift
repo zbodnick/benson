@@ -2,6 +2,15 @@ import XCTest
 @testable import JarvisCore
 
 final class ExpectedEffectsTests: XCTestCase {
+    func testLocalTypeChecksOnlyPayloadForChaining() {
+        XCTAssertEqual(JarvisOrchestrator.localTypePayload("type hello"), "hello")
+        XCTAssertEqual(JarvisOrchestrator.localTypePayload("Type High  effort!"), "High  effort!")
+        for command in ["type ", "type into the chat hi", "type in a box", "type hello then press enter",
+                        "type hello and click Send", "type hi; open Mail", "dictate hello"] {
+            XCTAssertNil(JarvisOrchestrator.localTypePayload(command), command)
+        }
+    }
+
     func testReturnPermissionIsNotInferredFromPayloadAndIsConsumedOnce() {
         typealias Chain = ExpectedEffects<Int>
         XCTAssertTrue(Chain.isReturn(["cmd+Enter"]))
@@ -11,6 +20,10 @@ final class ExpectedEffectsTests: XCTestCase {
         XCTAssertFalse(Chain.explicitSubmit("type send it tomorrow", searchField: false))
         XCTAssertFalse(Chain.explicitSubmit("send Alex a message, actually just draft it", searchField: false))
         XCTAssertFalse(Chain.explicitSubmit("search for trains\ncancel", searchField: true))
+        XCTAssertFalse(Chain.explicitSubmit("search for trains but never press Enter", searchField: true))
+        XCTAssertFalse(Chain.explicitSubmit("search for trains without submitting", searchField: true))
+        XCTAssertFalse(Chain.explicitSubmit("search for trains, dont hit return", searchField: true))
+        XCTAssertFalse(Chain.explicitSubmit("search for trains\rhold on", searchField: true))
         XCTAssertFalse(Chain.explicitSubmit("Search the site for trains", searchField: false))
         XCTAssertTrue(Chain.explicitSubmit("Search the site for trains", searchField: true))
         var effects = Chain()

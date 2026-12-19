@@ -1260,17 +1260,25 @@ public final class JarvisOrchestrator {
                     self.activeStreamRunner = nil
                 }
             }
-            await InteractionTrace.$current.withValue(trace) {
-                await self.runCommandPipeline(
-                    trimmed,
-                    taskID: taskID,
-                    fromOpenSession: fromOpenSession,
-                    untrustedOrigin: untrustedOrigin,
-                    commandWAV: commandWAV,
-                    matchingDraft: matchingDraft,
-                    preparation: pendingWarmPerception,
-                    shouldSettleScroll: recentlyScrolled
-                )
+            // Ownership moved out of speculativeDraft/warmPerception above.
+            // These unstructured tasks don't inherit cancellation from activeTask.
+            await withTaskCancellationHandler {
+                guard self.isTaskStillCurrent(taskID) else { return }
+                await InteractionTrace.$current.withValue(trace) {
+                    await self.runCommandPipeline(
+                        trimmed,
+                        taskID: taskID,
+                        fromOpenSession: fromOpenSession,
+                        untrustedOrigin: untrustedOrigin,
+                        commandWAV: commandWAV,
+                        matchingDraft: matchingDraft,
+                        preparation: pendingWarmPerception,
+                        shouldSettleScroll: recentlyScrolled
+                    )
+                }
+            } onCancel: {
+                matchingDraft?.cancel()
+                pendingWarmPerception?.cancel()
             }
         }
     }
@@ -1486,12 +1494,8 @@ public final class JarvisOrchestrator {
         activeTask?.cancel()
         activeTask = nil
         SafetyGate.shared.resolveConfirmation(approved: false)
-        if let runner = activeStreamRunner {
-            activeStreamRunner = nil
-            Task { @MainActor in
-                await runner.cancelAndStop()
-            }
-        }
+        activeStreamRunner?.cancel()
+        activeStreamRunner = nil
         dictation.cancel()
         InputInjector.shared.setAgentActing(false)
     }
@@ -1753,6 +1757,11 @@ public final class JarvisOrchestrator {
                     InteractionTrace.current?.count(.preparedPlan)
                     InteractionTrace.current?.count(.reusedAX)
                     if perception.frame != nil { InteractionTrace.current?.count(.reusedFrame) }
+                    // Promotion can release buffered steps before the provider finishes.
+                    // Apply the same policy as a fresh observation before that first step.
+                    if Self.untrustedContentApps.contains(perception.desktop.appName.lowercased()) || perception.cdpInfo != nil {
+                        sessionWebTainted = true
+                    }
                     let allowDraftStreaming = !fromOpenSession || draft.policy.jevKey != nil
                     var draftStreamRunner: LiveStreamBatchRunner? = nil
                     if allowDraftStreaming {
@@ -1794,9 +1803,10 @@ public final class JarvisOrchestrator {
                         streamLastClickPt = runner.lastClickPoint
                     }
                     guard isTaskStillCurrent(taskID) else { return }
-                    if outcome == nil && streamExecutedCount > 0 {
+                    if outcome == nil && draftStreamRunner?.beganExecution == true {
                         state.phase = .sleeping
                         WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+                        state.showReply("The stream stopped during an action. Check the result before trying again.", autoHideAfter: 5.5)
                         return
                     }
                     promotedDraftOutcome = outcome
@@ -1811,9 +1821,6 @@ public final class JarvisOrchestrator {
                 frame = perception.frame
                 llmResult = draft.llmResult
                 state.lastRedactionCount = frame?.redactedCount ?? 0
-                if Self.untrustedContentApps.contains(desktop.appName.lowercased()) || cdpInfo != nil {
-                    sessionWebTainted = true
-                }
                 lastFrame = frame
                 if let frame {
                     previousScreenHash = frame.dHash
@@ -3164,9 +3171,10 @@ public final class JarvisOrchestrator {
         }
         ScreenVisionEngine.shared.invalidateBufferedFrame()
         InteractionTrace.current?.count(.attempted)
-        await Task.detached(priority: .high) {
+        await TextStep.perform {
+            guard !Task.isCancelled else { return }
             block()
-        }.value
+        }
     }
 
     /// Final commands only. Validate the exact operation against live state before
@@ -3293,14 +3301,43 @@ public final class JarvisOrchestrator {
             }
         }
 
-        // Instant $0 voice control for reasoning / effort level (e.g. "change reasoning to extra high", "lowest effort")
-        if let newLevel = Self.parseEffortVoiceCommand(low, current: AppState.shared.reasoningEffort) {
-            AppState.shared.reasoningEffort = newLevel
-            return ("Effort: \(newLevel.displayName)", nil)
+        // Literal text takes priority over loose matches such as "high effort".
+        if shortcut == nil, strippedRaw.lowercased().hasPrefix("type ") {
+            let source = raw.lowercased().hasPrefix("type ") ? raw : strippedRaw
+            guard !fromOpenSession, !untrustedOrigin, let taskID,
+                  let text = Self.localTypePayload(source) else { return (nil, nil) }
+            let state = AppState.shared
+            let privacy = state.enablePrivacyShield
+            let excluded = privacy ? state.excludedAppNameSet() : []
+            let front = NSWorkspace.shared.frontmostApplication
+            let step = ActionStep(op: "type_text", text: text)
+            if let risk = SafetyGate.evaluateRisk(
+                for: step, frontmostApp: front?.localizedName ?? "", frontmostBundleID: front?.bundleIdentifier ?? "",
+                excludedAppNames: excluded, webTainted: sessionWebTainted,
+                allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacy
+            ) {
+                guard risk.hardBlocked else { return (nil, nil) }
+                stopForUnconfirmedAction(taskID: taskID, detail: risk.summary)
+                return ("", nil)
+            }
+            let token = InputInjector.shared.beginAgentActing()
+            defer { InputInjector.shared.endAgentActing(token: token) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            let journal = ActionJournal.shared
+            journal.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
+            let result = await executeSingle(
+                step, frame: nil, excludedApps: excluded, taskID: taskID,
+                expectedPID: front?.processIdentifier ?? 0, gestureRevision: InputInjector.shared.gestureRevision
+            )
+            guard isTaskStillCurrent(taskID) else { return ("", nil) }
+            if result.failed {
+                stopForUnconfirmedAction(taskID: taskID, detail: result.detail)
+            } else if let summary = journal.finishTask() {
+                state.showUndoChip(summary: summary, durationSeconds: 4)
+            }
+            return ("", nil)
         }
 
-        // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
-        let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
         if expansionDepth == 0, let replacement = TextStep.dictationRevision(strippedRaw) {
             let journal = ActionJournal.shared
             guard !fromOpenSession, !untrustedOrigin, !replacement.isEmpty,
@@ -3328,6 +3365,15 @@ public final class JarvisOrchestrator {
             if result.dispatched { journal.clear() }
             return (result.verified ? "" : result.detail, nil)
         }
+
+        // Instant $0 voice control for reasoning / effort level (e.g. "change reasoning to extra high", "lowest effort")
+        if let newLevel = Self.parseEffortVoiceCommand(low, current: AppState.shared.reasoningEffort) {
+            AppState.shared.reasoningEffort = newLevel
+            return ("Effort: \(newLevel.displayName)", nil)
+        }
+
+        // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
+        let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
         if !untrustedOrigin, let recCmd = ScreenRecorderEngine.parseCommand(effectiveRaw) {
             switch recCmd {
             case .start(let countdown):
@@ -3593,6 +3639,27 @@ public final class JarvisOrchestrator {
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "shift", "n"]) }
             return ("", nil)
         case "press enter", "hit enter", "enter", "return":
+            // A saved shortcut can cross between model and local steps. Its
+            // Return must honor the pending receipt (or a previous submission).
+            if let taskID, effects.edit != nil || effects.submitted {
+                let action = ActionStep(op: "key", key: "return")
+                if let risk = SafetyGate.evaluateRisk(
+                    for: action, frontmostApp: frontAppNow?.localizedName ?? "",
+                    frontmostBundleID: frontAppNow?.bundleIdentifier ?? "", excludedAppNames: excludedApps,
+                    webTainted: sessionWebTainted, allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacyOn
+                ) {
+                    stopForUnconfirmedAction(taskID: taskID, detail: risk.summary)
+                    return ("", nil)
+                }
+                let result = await executeSingle(
+                    action, frame: nil, excludedApps: excludedApps, taskID: taskID,
+                    expectedPID: frontAppNow?.processIdentifier ?? 0, gestureRevision: InputInjector.shared.gestureRevision
+                )
+                if result.failed || result.userCancelled {
+                    stopForUnconfirmedAction(taskID: taskID, detail: result.detail)
+                }
+                return ("", nil)
+            }
             await runTier0KeyAction { InputInjector.shared.pressKey("return") }
             return ("", nil)
         case "press escape", "escape":
@@ -3775,55 +3842,6 @@ public final class JarvisOrchestrator {
         let frontName = frontApp?.localizedName ?? ""
         let frontBundle = frontApp?.bundleIdentifier ?? ""
         let frontPID = frontApp?.processIdentifier ?? 0
-
-        let typeSource = strippedRaw.lowercased().hasPrefix("type ")
-            ? strippedRaw
-            : raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typeSource.lowercased().hasPrefix("type ") && typeSource.count > 5 {
-            guard !Self.looksLikeMultiStepGoal(typeSource),
-                  !typeSource.lowercased().hasPrefix("type in "),
-                  !typeSource.lowercased().hasPrefix("type into ") else { return (nil, nil) }
-            if InputInjector.shared.isSecureInputActive() {
-                return ("Password field active — type it manually.", nil)
-            }
-            let txt = String(typeSource.dropFirst(5))
-            let step = ActionStep(
-                op: "type_text", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
-                dx: nil, dy: nil, text: txt, key: nil, keys: nil, target: nil,
-                url: nil, query: nil, script: nil, command: nil, ms: nil, label: nil
-            )
-            if SafetyGate.evaluateRisk(
-                for: step,
-                frontmostApp: frontName,
-                frontmostBundleID: frontBundle,
-                excludedAppNames: excludedApps,
-                webTainted: sessionWebTainted,
-                allowedWebHosts: allowedWebHosts,
-                privacyShieldEnabled: privacyOn
-            ) == nil {
-                let token = InputInjector.shared.beginAgentActing()
-                defer { InputInjector.shared.endAgentActing(token: token) }
-                ScreenVisionEngine.shared.invalidateBufferedFrame()
-                InteractionTrace.current?.count(.attempted)
-                let edit = await TextStep.perform {
-                    TextStep.edit(txt, mode: .insert, pid: frontPID, privacy: privacyOn, excluded: excludedApps)
-                }
-                guard !Task.isCancelled else { return ("", nil) }
-                guard let receipt = edit?.receipt, edit?.verified == true else {
-                    let detail = edit?.detail ?? TextStep.unavailable
-                    if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: detail) }
-                    return (detail, nil)
-                }
-                InteractionTrace.current?.count(.verifiedEdit)
-                ActionJournal.shared.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
-                ActionJournal.shared.recordEdit(receipt, charCount: txt.count, replacement: false)
-                if let summary = ActionJournal.shared.finishTask() {
-                    state.showUndoChip(summary: summary, durationSeconds: 4)
-                }
-                return ("", nil)
-            }
-            return (nil, nil)
-        }
 
         // Tier-0 instant $0 site & app launch across all natural phrasings
         // ("open / open up / go to / go onto / pull up / bring up / switch to / launch / start / visit / head to / take me to ...") -> ~25 ms!
@@ -4316,13 +4334,17 @@ public final class JarvisOrchestrator {
         private let taskID: UUID
         private let frame: CapturedFrame?
         private let desktop: DesktopContextSnapshot
-        private let continuation: AsyncStream<ActionStep>.Continuation
-        // The provider can already have queued the next action while a click
-        // is in flight. Look ahead without waiting for another network token.
-        private let bindingHints = OSAllocatedUnfairLock(initialState: [Bool]())
+        private typealias Queued = (ActionStep, NextStepSignal?)
+        private let continuation: AsyncStream<Queued>.Continuation
+        private let producer = OSAllocatedUnfairLock(initialState: (index: 0, prior: Optional<NextStepSignal>.none))
+        private let lookahead = ActionLookahead<InputInjector.TextPlan>()
+        private let trace = InteractionTrace.current
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
 
+        // Cancellation during the first write or its readback leaves executedCount
+        // at zero. That is not proof that replaying the command is safe.
+        private(set) var beganExecution = false
         private(set) var executedCount = 0
         private(set) var readOnlyForObservation = true
         private(set) var results: [String] = []
@@ -4343,7 +4365,7 @@ public final class JarvisOrchestrator {
             self.taskID = taskID
             self.frame = frame
             self.desktop = desktop
-            let (stream, cont) = AsyncStream<ActionStep>.makeStream()
+            let (stream, cont) = AsyncStream<Queued>.makeStream()
             self.continuation = cont
             self.drainTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -4352,15 +4374,20 @@ public final class JarvisOrchestrator {
         }
 
         nonisolated func yield(_ step: ActionStep) {
-            bindingHints.withLock { hints in
-                hints.append(ExpectedEffects<TextEditReceipt>.needsBinding(step.op))
-                continuation.yield(step)
+            producer.withLock { queue in
+                let binds = ExpectedEffects<TextEditReceipt>.needsBinding(step.op)
+                if queue.index > 0, binds, let text = step.text,
+                   text.utf16.count <= TextReadback.limit,
+                   lookahead.start(index: queue.index, prepare: { InputInjector.TextPlan(text) }) != nil {
+                    trace?.count(.lookaheadStarted)
+                }
+                queue.prior?.resolve(bindsFocus: binds)
+                let click = step.op == "click" || step.op == "double_click" || step.op == "ocr_click"
+                let next = click ? NextStepSignal() : nil
+                queue.prior = next
+                queue.index += 1
+                continuation.yield((step, next))
             }
-        }
-
-        private var nextStepBindsFocus: Bool {
-            let index = executedCount + 1
-            return bindingHints.withLock { $0.indices.contains(index) && $0[index] }
         }
 
         func finish() async {
@@ -4371,18 +4398,26 @@ public final class JarvisOrchestrator {
             }
         }
 
-        func cancelAndStop() async {
+        func cancel() {
             haltedForPostStream = true
+            lookahead.close()
             continuation.finish()
             drainTask?.cancel()
+        }
+
+        func cancelAndStop() async {
+            cancel()
             if let t = drainTask {
                 await t.value
                 drainTask = nil
             }
-            InputInjector.shared.setAgentActing(false)
+            if orchestrator.activeTaskID == taskID {
+                InputInjector.shared.setAgentActing(false)
+            }
         }
 
-        private func drainLoop(stream: AsyncStream<ActionStep>) async {
+        private func drainLoop(stream: AsyncStream<Queued>) async {
+            defer { lookahead.close() }
             let state = AppState.shared
             let privacyOn = state.enablePrivacyShield
             let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
@@ -4391,7 +4426,7 @@ public final class JarvisOrchestrator {
             var boostedHighFPS = false
             var didClearInlineDrawings = false
 
-            for await action in stream {
+            for await (action, next) in stream {
                 // A streamed prefix can differ from the provider's final plan.
                 if !DesktopEvidence.isReadOnly(action.op) { readOnlyForObservation = false }
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
@@ -4438,7 +4473,7 @@ public final class JarvisOrchestrator {
                 let isHardwareInput = Self.isHardwareInputOp(action.op)
                 let wasWebTainted = orchestrator.sessionWebTainted
                 let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
-                    && !nextStepBindsFocus
+                    && next?.bindsFocus != true
                 let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
                 let exec: SingleExecResult
@@ -4508,6 +4543,7 @@ public final class JarvisOrchestrator {
                         let known: (pid: pid_t, appName: String, bundleID: String)? = target.pid > 0
                             ? (target.pid, target.app, target.bundle)
                             : nil
+                        self.beganExecution = true
                         let res = await self.orchestrator.executeSingle(
                             action,
                             frame: self.frame,
@@ -4534,14 +4570,15 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         return
                     case .executed(let rawExec, let preROIHash, let prePID):
-                        if (action.op == "click" || action.op == "double_click"), !nextStepBindsFocus,
+                        if (action.op == "click" || action.op == "double_click"), next?.bindsFocus != true,
                            !rawExec.failed,
                            let clickedPt = rawExec.clickedPoint,
                            let preROIHash, preROIHash != 0 {
                             let unchanged = await orchestrator.verifyPostClickROIChange(
                                 at: clickedPt,
                                 preROIHash: preROIHash,
-                                preFrontPID: prePID
+                                preFrontPID: prePID,
+                                next: next
                             )
                             exec = SingleExecResult(
                                 rawExec.detail,
@@ -4598,6 +4635,7 @@ public final class JarvisOrchestrator {
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                     }
                     let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
+                    beganExecution = true
                     let res = await orchestrator.executeSingle(
                         action,
                         frame: frame,
@@ -4609,6 +4647,7 @@ public final class JarvisOrchestrator {
                         expectedPID: stepPreFrontPID,
                         gestureRevision: gestureRevision,
                         expectedTextPoint: orchestrator.effects.focusPoint,
+                        preparedText: lookahead.take(index: executedCount),
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
                         shouldVerifyROI: shouldVerifyROI,
@@ -4780,6 +4819,8 @@ public final class JarvisOrchestrator {
             }
         }
 
+        let lookahead = ActionLookahead<InputInjector.TextPlan>()
+        defer { lookahead.close() }
         batch: for (idx, action) in actions.enumerated() {
             if !isTaskStillCurrent(taskID) { break }
             if !steeringQueue.isEmpty {
@@ -4799,6 +4840,11 @@ public final class JarvisOrchestrator {
             let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
             let nextIsTypeText = idx + 1 < actions.count && ExpectedEffects<TextEditReceipt>.needsBinding(actions[idx + 1].op)
+            let preparedText = lookahead.take(index: idx)
+            if nextIsTypeText, let text = actions[idx + 1].text, text.utf16.count <= TextReadback.limit,
+               lookahead.start(index: idx + 1, prepare: { InputInjector.TextPlan(text) }) != nil {
+                InteractionTrace.current?.count(.lookaheadStarted)
+            }
             let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
             let shouldVerifyROI = isClickForFocusGuard && !nextIsTypeText
             let isHardwareInput = ["click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "ax_press", "ax_set_value"].contains(action.op)
@@ -5037,6 +5083,7 @@ public final class JarvisOrchestrator {
                     expectedPID: stepPreFrontPID,
                     gestureRevision: gestureRevision,
                     expectedTextPoint: effects.focusPoint,
+                    preparedText: preparedText,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
                     shouldVerifyROI: shouldVerifyROI,
@@ -5107,6 +5154,7 @@ public final class JarvisOrchestrator {
         expectedPID: pid_t,
         gestureRevision: UInt64,
         expectedTextPoint: CGPoint? = nil,
+        preparedText: InputInjector.TextPlan? = nil,
         expectedAXTitle: String? = nil,
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
@@ -5255,7 +5303,7 @@ public final class JarvisOrchestrator {
                    stamp.inputRevision != InputInjector.shared.userInputRevision { return nil }
                 return TextStep.edit(
                     txt, mode: replace ? .replaceSelection : .insert, pid: expectedPID, point: expectedTextPoint,
-                    privacy: privacyOn, excluded: excludedApps
+                    privacy: privacyOn, excluded: excludedApps, prepared: preparedText
                 )
             }
             return finishEdit(edit, taskID: taskID, count: txt.count, replacement: replace)
@@ -6110,10 +6158,16 @@ public final class JarvisOrchestrator {
     private func verifyPostClickROIChange(
         at point: CGPoint,
         preROIHash: UInt64?,
-        preFrontPID: pid_t
+        preFrontPID: pid_t,
+        next: NextStepSignal? = nil
     ) async -> Bool {
         guard let preROIHash, preROIHash != 0 else { return false }
-        try? await Task.sleep(nanoseconds: 90_000_000)
+        if let next {
+            if await next.waitForFocus(until: .now + .milliseconds(90)) { return false }
+        } else {
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+        guard !Task.isCancelled else { return false }
         let postFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if postFrontPID != preFrontPID { return false }
         guard let postROIHash = ScreenVisionEngine.shared.currentROIDHash(at: point), postROIHash != 0 else {
@@ -7322,6 +7376,16 @@ public final class JarvisOrchestrator {
             return current.stepped(by: -1)
         }
         return nil
+    }
+
+    nonisolated static func localTypePayload(_ command: String) -> String? {
+        guard command.lowercased().hasPrefix("type ") else { return nil }
+        let payload = String(command.dropFirst(5))
+        // The leading verb itself is a chaining cue. Inspect only the body.
+        let words = payload.split(whereSeparator: \.isWhitespace)
+        guard !payload.contains(";"), let first = words.first?.lowercased(),
+              first != "in", first != "into", !looksLikeMultiStepGoal(words.joined(separator: " ")) else { return nil }
+        return payload
     }
 
     private nonisolated static func looksLikeMultiStepGoal(_ text: String) -> Bool {

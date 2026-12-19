@@ -85,9 +85,11 @@ final class TextInteractionEngine: Sendable {
     }
 
     func validate(_ receipt: TextEditReceipt) -> Bool {
-        guard isCurrent(receipt.target),
+        guard !Task.isCancelled, isCurrent(receipt.target),
               readback(receipt.target)?.stamp == receipt.stamp else { return false }
-        return isCurrent(receipt.target)
+        // Stop can arrive during either blocking AX probe. Don't authorize a
+        // dependent Return or Undo just because the field still matches.
+        return isCurrent(receipt.target) && !Task.isCancelled
     }
 
     /// An explicit Undo click itself invalidates the original input revision.
@@ -102,6 +104,7 @@ final class TextInteractionEngine: Sendable {
 
     func edit(
         _ text: String, in target: TextTargetBinding, mode: TextEditMode = .insert,
+        prepared: InputInjector.TextPlan? = nil,
         isCancelled: () -> Bool = { Task.isCancelled }
     ) -> TextEditResult {
         guard editing.try() else { return .refused("Another text edit is in progress.") }
@@ -113,7 +116,7 @@ final class TextInteractionEngine: Sendable {
         // clipboard snapshot, so require the same state on its second preflight.
         var prior: TextReadback?
         var expected: String?
-        let outcome = input.dispatchText(text, to: target.pid) { sentUnits in
+        let outcome = input.dispatchText(text, to: target.pid, prepared: prepared) { sentUnits in
             guard !isCancelled(), self.isCurrent(target),
                   let live = self.readback(target, includeValue: sentUnits == 0) else { return false }
             if sentUnits == 0 {
