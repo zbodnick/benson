@@ -76,6 +76,7 @@ final class DictationSession {
     private(set) var id: UUID?
     private var input: AsyncStream<String>.Continuation?
     private var worker: Task<Void, Never>?
+    private var trace: InteractionTrace?
 
     /// Resolve focus once, in parallel with speech. A failed bind or an unverified
     /// edit terminates the stream; neither is permission to try a different field.
@@ -92,7 +93,10 @@ final class DictationSession {
         let (stream, continuation) = AsyncStream<String>.makeStream()
         self.id = id
         input = continuation
+        let trace = InteractionTrace.begin(.dictation)
+        self.trace = trace
         let task = Task { @MainActor [weak self] in
+            defer { trace?.finish(cancelled: Task.isCancelled || interrupted()) }
             guard !Task.isCancelled, self?.id == id else { return }
             defer {
                 if self?.id == id { self?.clear() }
@@ -105,16 +109,20 @@ final class DictationSession {
             var verified: [Edit] = []
             for await chunk in stream {
                 guard !Task.isCancelled, self?.id == id, !interrupted() else { return }
+                trace?.count(.attempted)
                 guard let edit = await insert(target, chunk) else {
+                    trace?.outcome(.uncertain)
                     if !Task.isCancelled && !interrupted() { complete(nil) }
                     return
                 }
                 verified.append(edit)
+                trace?.count(.verifiedEdit)
             }
             // The final partial may already have been committed well before EOS.
             guard !Task.isCancelled, self?.id == id, !interrupted(), let last = verified.last else { return }
             let valid = await validateLast(last)
             guard !Task.isCancelled, self?.id == id, !interrupted() else { return }
+            trace?.outcome(valid ? .verifiedDictation : .uncertain)
             complete(valid ? verified : nil)
         }
         worker = task
@@ -134,6 +142,7 @@ final class DictationSession {
 
     func cancel(id: UUID? = nil) {
         guard id == nil || self.id == id else { return }
+        trace?.stopping()
         worker?.cancel()
         clear()
     }
@@ -142,6 +151,7 @@ final class DictationSession {
         input?.finish()
         input = nil
         worker = nil
+        trace = nil
         id = nil
     }
 }
