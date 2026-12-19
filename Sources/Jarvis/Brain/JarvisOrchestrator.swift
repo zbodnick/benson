@@ -1809,6 +1809,7 @@ public final class JarvisOrchestrator {
             } else if let stationaryHit {
                 // AX-only follow-ups, including no-action deep escalations.
                 // Never use old AX masks for a new image or reuse CDP data.
+                InteractionTrace.current?.count(.reusedAX)
                 desktop = stationaryHit
                 cdpInfo = nil
                 frame = nil
