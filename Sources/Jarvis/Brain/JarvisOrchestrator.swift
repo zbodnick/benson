@@ -435,6 +435,7 @@ public final class JarvisOrchestrator {
 
     public func startDictation(id: UUID, mode: DictationMode) -> Bool {
         dictation.cancel()
+        _ = ActionJournal.shared.takeDictation()
         cancelSpeculativeDraft()
         cancelWarmPerception()
         let revision = InputInjector.shared.userInputRevision
@@ -479,6 +480,7 @@ public final class JarvisOrchestrator {
             if let summary = journal.finishTask() {
                 AppState.shared.showUndoChip(summary: summary, durationSeconds: 4.0)
             }
+            journal.rememberDictation(edits.map { $0.0 })
             SoundCuePlayer.shared.play(.done)
         }
         return true
@@ -1366,6 +1368,7 @@ public final class JarvisOrchestrator {
     }
 
     public func emergencyStop(reason: String = "Stopped.") {
+        _ = ActionJournal.shared.takeDictation()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
@@ -1399,6 +1402,7 @@ public final class JarvisOrchestrator {
     /// Put Jarvis completely dormant until the wake word ("Jarvis") or manual hotkey is triggered again.
     /// Immediately cancels active work, hides the status pill (0ms), and lets Parakeet & SCStream auto-unload.
     public func sleepListening(reason: String? = nil) {
+        _ = ActionJournal.shared.takeDictation()
         WakeAndSTTManager.shared.cancelPendingCloudSTT()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         cancelSpeculativeDraft()
@@ -1721,8 +1725,7 @@ public final class JarvisOrchestrator {
                             orchestrator: self,
                             taskID: taskID,
                             frame: perception.frame,
-                            initialFrontmostApp: perception.desktop.appName,
-                            initialFrontmostBundleID: perception.desktop.bundleID
+                            desktop: perception.desktop
                         )
                         activeStreamRunner = runner
                         draftStreamRunner = runner
@@ -1854,8 +1857,7 @@ public final class JarvisOrchestrator {
                     orchestrator: self,
                     taskID: taskID,
                     frame: lastFrame,
-                    initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    desktop: desktop
                 )
                 activeStreamRunner = streamRunner
                 do {
@@ -2340,8 +2342,7 @@ public final class JarvisOrchestrator {
                     orchestrator: self,
                     taskID: taskID,
                     frame: lastFrame,
-                    initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    desktop: desktop
                 )
                 activeStreamRunner = streamRunner
 
@@ -2692,8 +2693,8 @@ public final class JarvisOrchestrator {
                     remainingActions,
                     taskID: taskID,
                     frame: lastFrame,
-                    initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID
+                    streamedCount: streamExecutedCount,
+                    desktop: desktop
                 )
                 guard isTaskStillCurrent(taskID) else { return }
                 combinedResults.append(contentsOf: batch.results)
@@ -3140,6 +3141,30 @@ public final class JarvisOrchestrator {
 
         // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
         let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
+        if expansionDepth == 0, let replacement = TextStep.dictationRevision(strippedRaw) {
+            let journal = ActionJournal.shared
+            guard !fromOpenSession, !untrustedOrigin, !replacement.isEmpty,
+                  !Self.looksLikeMultiStepGoal(replacement), let receipt = journal.takeDictation(),
+                  Self.allowedDictationApp()?.processIdentifier == receipt.target.pid else {
+                return ("I need an unchanged recent dictation in the current field.", nil)
+            }
+            let state = AppState.shared
+            let privacy = state.enablePrivacyShield
+            let excluded = privacy ? state.excludedAppNameSet() : []
+            let step = ActionStep(op: "ax_set_value", text: replacement)
+            guard SafetyGate.evaluateRisk(
+                for: step, frontmostApp: receipt.target.appName, frontmostBundleID: receipt.target.bundleID,
+                excludedAppNames: excluded, webTainted: sessionWebTainted,
+                allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacy
+            ) == nil else { return ("I couldn’t safely revise this draft.", nil) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            let result = await TextStep.perform {
+                TextInteractionEngine.shared.reviseDraft(receipt, value: replacement, privacy: privacy, excluded: excluded)
+            }
+            guard !Task.isCancelled else { return ("", nil) }
+            if result.dispatched { journal.clear() }
+            return (result.verified ? "" : result.detail, nil)
+        }
         if !untrustedOrigin, let recCmd = ScreenRecorderEngine.parseCommand(effectiveRaw) {
             switch recCmd {
             case .start(let countdown):
@@ -3629,7 +3654,9 @@ public final class JarvisOrchestrator {
             ? strippedRaw
             : raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if typeSource.lowercased().hasPrefix("type ") && typeSource.count > 5 {
-            guard !Self.looksLikeMultiStepGoal(typeSource) else { return (nil, nil) }
+            guard !Self.looksLikeMultiStepGoal(typeSource),
+                  !typeSource.lowercased().hasPrefix("type in "),
+                  !typeSource.lowercased().hasPrefix("type into ") else { return (nil, nil) }
             if InputInjector.shared.isSecureInputActive() {
                 return ("Password field active — type it manually.", nil)
             }
@@ -3991,7 +4018,7 @@ public final class JarvisOrchestrator {
                         }
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                         let res = await Task.detached(priority: .high) {
-                            AccessibilityEngine.shared.press(id: axMatch.id, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+                            AccessibilityEngine.shared.press(id: axMatch.id, generation: snap.generation, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
                         }.value
                         if res.ok {
                             if let pt = res.point {
@@ -4022,13 +4049,13 @@ public final class JarvisOrchestrator {
                         if picked.confidence >= 0.78,
                            picked.choice.hasPrefix("id_"),
                            let chosenID = Int(picked.choice.dropFirst(3)) {
-                            let chosenNode = AccessibilityEngine.shared.cachedNode(id: chosenID)
-                            guard await isResolvedTargetSafe(resolvedTitle: chosenNode?.title ?? "", at: chosenNode?.center) else {
+                            guard let chosenNode = snap.elements.first(where: { $0.id == chosenID }),
+                                  await isResolvedTargetSafe(resolvedTitle: chosenNode.title, at: chosenNode.center) else {
                                 return (nil, snap)
                             }
                             ScreenVisionEngine.shared.invalidateBufferedFrame()
                             let res = await Task.detached(priority: .high) {
-                                AccessibilityEngine.shared.press(id: chosenID, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+                                AccessibilityEngine.shared.press(id: chosenID, generation: snap.generation, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
                             }.value
                             if res.ok {
                                 if let pt = res.point {
@@ -4208,8 +4235,7 @@ public final class JarvisOrchestrator {
         private unowned let orchestrator: JarvisOrchestrator
         private let taskID: UUID
         private let frame: CapturedFrame?
-        private let initialFrontmostApp: String
-        private let initialFrontmostBundleID: String
+        private let desktop: DesktopContextSnapshot
         private let continuation: AsyncStream<ActionStep>.Continuation
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
@@ -4227,14 +4253,12 @@ public final class JarvisOrchestrator {
             orchestrator: JarvisOrchestrator,
             taskID: UUID,
             frame: CapturedFrame?,
-            initialFrontmostApp: String,
-            initialFrontmostBundleID: String
+            desktop: DesktopContextSnapshot
         ) {
             self.orchestrator = orchestrator
             self.taskID = taskID
             self.frame = frame
-            self.initialFrontmostApp = initialFrontmostApp
-            self.initialFrontmostBundleID = initialFrontmostBundleID
+            self.desktop = desktop
             let (stream, cont) = AsyncStream<ActionStep>.makeStream()
             self.continuation = cont
             self.drainTask = Task { @MainActor [weak self] in
@@ -4312,8 +4336,8 @@ public final class JarvisOrchestrator {
                 }
 
                 let frontApp = NSWorkspace.shared.frontmostApplication
-                let liveFrontApp = frontApp?.localizedName ?? initialFrontmostApp
-                let liveFrontBundle = frontApp?.bundleIdentifier ?? initialFrontmostBundleID
+                let liveFrontApp = frontApp?.localizedName ?? desktop.appName
+                let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
                 let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
                 if action.op == "type_text" && lastActionWasClick {
@@ -4498,6 +4522,8 @@ public final class JarvisOrchestrator {
                         excludedApps: excludedApps,
                         taskID: taskID,
                         alreadyDodged: false,
+                        observation: desktop,
+                        initialStep: executedCount == 0,
                         expectedPID: stepPreFrontPID,
                         expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
@@ -4640,8 +4666,8 @@ public final class JarvisOrchestrator {
         _ actions: [ActionStep],
         taskID: UUID,
         frame: CapturedFrame?,
-        initialFrontmostApp: String,
-        initialFrontmostBundleID: String
+        streamedCount: Int,
+        desktop: DesktopContextSnapshot
     ) async -> (results: [String], didNavOrSearch: Bool, didHover: Bool, anyActionFailed: Bool, hitSecureInput: Bool, roiUnchanged: Bool, lastClickPoint: CGPoint?) {
         var log: [String] = []
         var didNavOrSearch = false
@@ -4691,8 +4717,8 @@ public final class JarvisOrchestrator {
             }
 
             let frontApp = NSWorkspace.shared.frontmostApplication
-            let liveFrontApp = frontApp?.localizedName ?? initialFrontmostApp
-            let liveFrontBundle = frontApp?.bundleIdentifier ?? initialFrontmostBundleID
+            let liveFrontApp = frontApp?.localizedName ?? desktop.appName
+            let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
             let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
             if action.op == "type_text" && lastActionWasClick {
@@ -4938,6 +4964,8 @@ public final class JarvisOrchestrator {
                     excludedApps: excludedApps,
                     taskID: taskID,
                     alreadyDodged: false,
+                    observation: desktop,
+                    initialStep: idx == 0 && streamedCount == 0,
                     expectedPID: stepPreFrontPID,
                     expectedTextPoint: lastActionWasClick ? lastClickPoint : nil,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
@@ -5008,6 +5036,8 @@ public final class JarvisOrchestrator {
         taskID: UUID? = nil,
         alreadyDodged: Bool = false,
         knownTarget: (pid: pid_t, appName: String, bundleID: String)? = nil,
+        observation: DesktopContextSnapshot? = nil,
+        initialStep: Bool = false,
         expectedPID: pid_t = 0,
         expectedTextPoint: CGPoint? = nil,
         expectedAXTitle: String? = nil,
@@ -5105,8 +5135,15 @@ public final class JarvisOrchestrator {
         case "type_text", "replace_selection":
             guard let txt = a.text else { return SingleExecResult("missing text", failed: true) }
             let replace = a.op == "replace_selection"
-            let edit = await TextStep.perform {
-                TextStep.edit(
+            let edit = await TextStep.perform { () -> TextEditResult? in
+                // Before any action has legitimately changed focus, bind typing
+                // to the same editor the plan saw, not merely the frontmost PID.
+                if initialStep {
+                    guard let stamp = observation?.focusStamp, stamp.isCurrent() else { return nil }
+                }
+                if let stamp = observation?.focusStamp,
+                   stamp.inputRevision != InputInjector.shared.userInputRevision { return nil }
+                return TextStep.edit(
                     txt, mode: replace ? .replaceSelection : .insert, pid: expectedPID, point: expectedTextPoint,
                     privacy: privacyOn, excluded: excludedApps
                 )
@@ -5152,7 +5189,9 @@ public final class JarvisOrchestrator {
             return SingleExecResult("armed local watcher: \(cond)")
 
         case "ax_press":
-            guard let id = a.id else { return SingleExecResult("missing id", failed: true) }
+            guard let id = a.id, let observation, AccessibilityEngine.shared.isCurrent(observation) else {
+                return SingleExecResult("Stale AX target. Observe again.", failed: true)
+            }
             let cachedNode = AccessibilityEngine.shared.cachedNode(id: id)
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_press overlapping active confirmation card", failed: true)
@@ -5189,7 +5228,7 @@ public final class JarvisOrchestrator {
             }
             let bgOnly = state.backgroundModeEnabled
             let r = await Task.detached(priority: .high) {
-                AccessibilityEngine.shared.press(id: id, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+                AccessibilityEngine.shared.press(id: id, generation: observation.generation, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
             }.value
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
@@ -5197,7 +5236,10 @@ public final class JarvisOrchestrator {
             return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
 
         case "ax_set_value":
-            guard let id = a.id, let text = a.text else { return SingleExecResult("missing id/text", failed: true) }
+            guard let id = a.id, let text = a.text, let observation, AccessibilityEngine.shared.isCurrent(observation),
+                  observation.focusStamp?.inputRevision == InputInjector.shared.userInputRevision else {
+                return SingleExecResult("The text target changed. Check the field before continuing.", failed: true)
+            }
             let cachedNode = AccessibilityEngine.shared.cachedNode(id: id)
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_set_value overlapping active confirmation card", failed: true)
@@ -5234,7 +5276,7 @@ public final class JarvisOrchestrator {
             }
             let bgOnly = state.backgroundModeEnabled
             let r = await TextStep.perform {
-                AccessibilityEngine.shared.setTextValue(id: id, value: text, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+                AccessibilityEngine.shared.setTextValue(id: id, value: text, generation: observation.generation, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
             }
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
@@ -6456,6 +6498,7 @@ public final class JarvisOrchestrator {
     }
 
     private nonisolated static func looksLikeFastPathCandidate(_ raw: String) -> Bool {
+        if TextStep.dictationRevision(stripLeadingFillersAndPoliteLead(raw)) != nil { return true }
         let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
         let cleaned = stripLeadingFillersAndPoliteLead(raw).trimmingCharacters(in: trimChars)
         let low = cleaned.lowercased()

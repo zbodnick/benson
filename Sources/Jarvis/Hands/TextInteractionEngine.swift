@@ -21,6 +21,17 @@ struct TextEditReceipt: Sendable {
     let target: TextTargetBinding
     let canUndo: Bool
     fileprivate let stamp: TextReadback.Stamp
+    fileprivate var prior: TextReadback.Stamp? = nil
+    fileprivate var startedEmpty = false
+
+    /// A single dictation session is bound to one control. Require continuity
+    /// across *all* chunks before offering a whole-draft revision.
+    static func wholeDraft(_ chunks: [Self]) -> Self? {
+        guard let first = chunks.first, first.startedEmpty,
+              chunks.allSatisfy({ CFEqual(first.target.element, $0.target.element) && $0.canUndo }),
+              zip(chunks, chunks.dropFirst()).allSatisfy({ $0.stamp == $1.prior }) else { return nil }
+        return chunks.last
+    }
 }
 
 struct TextEditResult: Sendable {
@@ -123,11 +134,18 @@ final class TextInteractionEngine: Sendable {
         return verify(outcome, target: target, before: before, expected: expected, isCancelled: isCancelled)
     }
 
+    func reviseDraft(_ receipt: TextEditReceipt, value: String, privacy: Bool, excluded: Set<String>) -> TextEditResult {
+        setWholeValue(value, on: receipt.target.element, backgroundOnly: true,
+                      privacyShieldEnabled: privacy, excludedAppNames: excluded,
+                      expected: receipt, isCancelled: { Task.isCancelled })
+    }
+
     /// The only whole-field operation. Bind the cached element itself, never a
     /// click at its former coordinates. An AX error is not permission to type.
     func setWholeValue(
         _ value: String, on element: AXUIElement, backgroundOnly: Bool,
-        privacyShieldEnabled: Bool, excludedAppNames: Set<String>, isCancelled: () -> Bool
+        privacyShieldEnabled: Bool, excludedAppNames: Set<String>, expected: TextEditReceipt? = nil,
+        isCancelled: () -> Bool
     ) -> TextEditResult {
         guard editing.try() else { return .refused("Another text edit is in progress.") }
         defer { editing.unlock() }
@@ -138,13 +156,17 @@ final class TextInteractionEngine: Sendable {
               !isCancelled(), isCurrent(target) else {
             return .refused("Cannot safely bind and verify this AX text field.")
         }
+        if let expected, before.stamp != expected.stamp || !isCurrent(expected.target) {
+            return .refused("The draft changed. I left it alone.")
+        }
         if original.utf16.elementsEqual(value.utf16), let stamp = before.stamp {
             return TextEditResult(outcome: .notSent, detail: "Field already matches.",
                                   receipt: TextEditReceipt(target: target, canUndo: false, stamp: stamp))
         }
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
-              settable.boolValue, isCurrent(target), !isCancelled() else {
+              settable.boolValue, isCurrent(target), readback(target)?.stamp == before.stamp,
+              isFrontmost(target), !isCancelled() else {
             return .refused("Cannot safely set this field's value.")
         }
         let error = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
@@ -169,7 +191,7 @@ final class TextInteractionEngine: Sendable {
                       let stamp = after.stamp else { continue }
                 guard isCurrent(target), !isCancelled() else { break }
                 let receipt = TextEditReceipt(target: target, canUndo: outcome == .posted && stamp.selection?.length == 0,
-                                              stamp: stamp)
+                                              stamp: stamp, prior: before.stamp, startedEmpty: before.count == 0)
                 return TextEditResult(outcome: outcome, detail: "Text edit verified.", receipt: receipt)
             }
         }

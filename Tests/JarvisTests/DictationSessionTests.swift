@@ -3,6 +3,15 @@ import XCTest
 @testable import JarvisCore
 
 final class DictationSessionTests: XCTestCase {
+    func testNamedIntentCannotFallThroughToPlainDictation() {
+        for command in ["dictate into the chat hello", "type  into\tthe chat hello"] {
+            XCTAssertEqual(WakeAndSTTManager.parseLiveDictation(from: command),
+                           LiveDictationMatch(targetBox: "chat", body: "hello"))
+        }
+        XCTAssertNil(WakeAndSTTManager.parseLiveDictation(from: "dictate into the unknown field hello"))
+        XCTAssertNil(WakeAndSTTManager.parseLiveDictation(from: "type in the search bar"))
+    }
+
     func testNamedTargetMustBeTheRequestedInputNotAnIncidentalLabel() {
         XCTAssertTrue(DictationField.matches("chat box", role: "AXTextArea", label: "Chat…"))
         XCTAssertTrue(DictationField.matches("search bar", role: "SearchField", label: ""))

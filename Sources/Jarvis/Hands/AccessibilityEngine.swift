@@ -254,6 +254,21 @@ public struct AXNodeSnapshot: Sendable, Codable {
     }
 }
 
+/// AX references are immutable identity tokens here, never dereferenced for text.
+/// Re-query the live app instead of trusting a PID or equal-sized window.
+struct DesktopFocusStamp: @unchecked Sendable {
+    let pid: pid_t
+    let window: AXUIElement
+    let title: String
+    let frame: CGRect
+    let focus: AXUIElement
+    let inputRevision: UInt64
+
+    func isCurrent() -> Bool {
+        AccessibilityEngine.shared.matchesFocus(self)
+    }
+}
+
 public struct DesktopContextSnapshot: Sendable {
     public let appName: String
     public let bundleID: String
@@ -265,6 +280,8 @@ public struct DesktopContextSnapshot: Sendable {
     /// Bounding boxes of any AXSecureTextField password inputs so Privacy Shield masks them locally.
     public let secureFieldRects: [CGRect]
     public let elapsedMs: Int
+    var generation: UInt64 = 0
+    var focusStamp: DesktopFocusStamp? = nil
 
     public var isVisuallyOpaque: Bool {
         elements.count < 4
@@ -473,6 +490,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private var revision = CaptureRevision()
     private var elementCache: [Int: AXUIElement] = [:]
     private var snapshotCache: [Int: AXNodeSnapshot] = [:]
     private var enhancedPIDs: Set<pid_t> = []
@@ -624,6 +642,29 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return AXIsProcessTrustedWithOptions(opts)
     }
 
+    func isCurrent(_ snapshot: DesktopContextSnapshot) -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid
+            && lock.withLock { revision.matches(snapshot.generation) }
+    }
+
+    fileprivate func matchesFocus(_ stamp: DesktopFocusStamp) -> Bool {
+        let input = InputInjector.shared
+        guard input.userInputRevision == stamp.inputRevision,
+              !input.isSecureInputActive(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == stamp.pid else { return false }
+        let app = AXUIElementCreateApplication(stamp.pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        let attrs = multiAttrs(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute] as CFArray, count: 2)
+        guard let window = Self.asAXElement(attrs[0]), CFEqual(window, stamp.window),
+              let focus = Self.asAXElement(attrs[1]), CFEqual(focus, stamp.focus) else { return false }
+        AXUIElementSetMessagingTimeout(window, 0.08)
+        let meta = multiAttrs(window, AXStaticAttrs.shared.windowMetaAttrs, count: AXStaticAttrs.shared.windowMetaCount)
+        return (meta[0] as? String ?? "") == stamp.title
+            && Self.extractFrame(posRaw: meta[1], sizeRaw: meta[2]) == stamp.frame
+            && input.userInputRevision == stamp.inputRevision
+            && NSWorkspace.shared.frontmostApplication?.processIdentifier == stamp.pid
+    }
+
     public func captureFrontmostSnapshot(
         maxElements: Int = 90,
         maxDepth: Int = 9,
@@ -632,6 +673,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
     ) -> DesktopContextSnapshot {
         let clock = ContinuousClock()
         let start = clock.now
+        let generation = lock.withLock { revision.begin() }
+        let inputRevision = InputInjector.shared.userInputRevision
         let mainDisplayBounds = CGDisplayBounds(CGMainDisplayID())
         var screenSize = (mainDisplayBounds.width > 0 && mainDisplayBounds.height > 0)
             ? mainDisplayBounds.size
@@ -659,8 +702,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if (privacyShieldEnabled && PrivacyAppPolicy.isPrivacyBlocked(appName: appName, bundleID: bundleID, userExcludedApps: excludedAppNames))
             || PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID) {
             lock.lock()
-            self.elementCache = [:]
-            self.snapshotCache = [:]
+            if revision.publish(generation) {
+                self.elementCache = [:]
+                self.snapshotCache = [:]
+            }
             lock.unlock()
             return DesktopContextSnapshot(
                 appName: appName,
@@ -765,6 +810,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         var secureRects: [CGRect] = []
         var newCache: [Int: AXUIElement] = [:]
         var newSnaps: [Int: AXNodeSnapshot] = [:]
+        var focusStamp: DesktopFocusStamp?
         var nextId = 1
         var visited = 0
         var chromeNodesAdded = 0
@@ -914,6 +960,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
             let focusedEl: AXUIElement? = (AXUIElementCopyAttributeValue(focusSourceApp, kAXFocusedUIElementAttribute as CFString, &focusedElObj) == .success)
                 ? Self.asAXElement(focusedElObj)
                 : nil
+            focusStamp = nil
+            if hasFocusedWindow, let focusedEl, CFEqual(focusSourceApp, appEl), !IsSecureEventInputEnabled() {
+                focusStamp = DesktopFocusStamp(
+                    pid: pid, window: rootEl, title: windowTitle, frame: windowFrame,
+                    focus: focusedEl, inputRevision: inputRevision
+                )
+            }
             if IsSecureEventInputEnabled(), let fEl = focusedEl,
                let frame = frameAttr(fEl), frame.width >= 4, frame.height >= 4 {
                 secureRects.append(frame)
@@ -1184,6 +1237,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             var bestSecure = secureRects
             var bestCache = newCache
             var bestSnaps = newSnaps
+            var bestFocus = focusStamp
 
             while !foundWebContent && CFAbsoluteTimeGetCurrent() < pollDeadline {
                 usleep(40_000)
@@ -1202,17 +1256,21 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     bestSecure = secureRects
                     bestCache = newCache
                     bestSnaps = newSnaps
+                    bestFocus = focusStamp
                 }
             }
             nodes = bestNodes
             secureRects = bestSecure
             newCache = bestCache
             newSnaps = bestSnaps
+            focusStamp = bestFocus
         }
 
         lock.lock()
-        self.elementCache = newCache
-        self.snapshotCache = newSnaps
+        if revision.publish(generation) {
+            self.elementCache = newCache
+            self.snapshotCache = newSnaps
+        }
         lock.unlock()
 
         let elapsed = start.duration(to: clock.now)
@@ -1227,7 +1285,9 @@ public final class AccessibilityEngine: @unchecked Sendable {
             screenSize: screenSize,
             elements: nodes,
             secureFieldRects: secureRects,
-            elapsedMs: ms
+            elapsedMs: ms,
+            generation: generation,
+            focusStamp: focusStamp
         )
     }
 
@@ -1737,12 +1797,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// Press a cached AX element directly (falls back to CGEvent click at its center unless `backgroundOnly == true`).
     public func press(
         id: Int,
+        generation: UInt64? = nil,
         backgroundOnly: Bool = false,
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
         lock.lock()
-        let el = elementCache[id]
+        let el = (generation.map { revision.matches($0) } ?? true) ? elementCache[id] : nil
         let snap = snapshotCache[id]
         lock.unlock()
 
@@ -1779,11 +1840,14 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     func setTextValue(
-        id: Int, value: String, backgroundOnly: Bool = false,
+        id: Int, value: String, generation: UInt64? = nil, backgroundOnly: Bool = false,
         privacyShieldEnabled: Bool = true, excludedAppNames: Set<String> = [],
         isCancelled: () -> Bool = { Task.isCancelled }
     ) -> (result: TextEditResult, point: CGPoint?) {
-        let (element, snapshot) = lock.withLock { (elementCache[id], snapshotCache[id]) }
+        let (element, snapshot) = lock.withLock {
+            let valid = generation.map { revision.matches($0) } ?? true
+            return (valid ? elementCache[id] : nil, snapshotCache[id])
+        }
         guard let element, let snapshot, !Self.isPointInsideActiveConfirmationCard(snapshot.center),
               !TextFieldPolicy.sensitive(role: snapshot.role, subrole: "", labels: [snapshot.title]) else {
             return (.refused("AX text field #\(id) unavailable or protected."), nil)

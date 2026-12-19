@@ -36,10 +36,22 @@ public final class ActionJournal {
     // Receipts are process-local; never serialize them with task metadata.
     private var currentEdits: [Int: TextEditReceipt] = [:]
     private var completedEdits: [Int: TextEditReceipt] = [:]
+    private var lastDictation: (receipt: TextEditReceipt, deadline: ContinuousClock.Instant)?
+
+    func rememberDictation(_ chunks: [TextEditReceipt]) {
+        lastDictation = TextEditReceipt.wholeDraft(chunks).map { ($0, .now + .seconds(60)) }
+    }
+
+    func takeDictation() -> TextEditReceipt? {
+        defer { lastDictation = nil }
+        guard let lastDictation, ContinuousClock.now < lastDictation.deadline else { return nil }
+        return lastDictation.receipt
+    }
 
     private init() {}
 
     public func beginTask(command: String, priorFrontmostBundleID: String?, priorFrontmostName: String?) {
+        lastDictation = nil
         currentCommand = command
         currentEntries = []
         currentEdits = [:]
@@ -91,6 +103,7 @@ public final class ActionJournal {
     }
 
     public func clear() {
+        lastDictation = nil
         currentCommand = nil
         currentEntries = []
         currentEdits = [:]
@@ -144,6 +157,7 @@ public final class ActionJournal {
 
     /// Execute rewind for the last completed task cleanly.
     public func rewindLastTask(allowAppleScript: Bool, cdpPort: Int?) async -> String {
+        lastDictation = nil
         guard let snap = lastCompletedTask else {
             return "Nothing recent to undo."
         }
