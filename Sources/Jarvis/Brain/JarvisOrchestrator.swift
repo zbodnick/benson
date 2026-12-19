@@ -4737,7 +4737,7 @@ public final class JarvisOrchestrator {
             }
         }
 
-        for (idx, action) in actions.enumerated() {
+        batch: for (idx, action) in actions.enumerated() {
             if !isTaskStillCurrent(taskID) { break }
             if !steeringQueue.isEmpty {
                 log.append("Paused remaining batch steps to apply live user steering")
@@ -4856,7 +4856,7 @@ public final class JarvisOrchestrator {
                         || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
                         log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
                         anyActionFailed = true
-                        break
+                        break batch
                     }
                     state.phase = .acting
                     state.liveStatusText = Self.narratingStatusLabel(for: action)
