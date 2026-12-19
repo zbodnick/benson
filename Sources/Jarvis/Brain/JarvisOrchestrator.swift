@@ -1799,9 +1799,10 @@ public final class JarvisOrchestrator {
                         streamLastClickPt = runner.lastClickPoint
                     }
                     guard isTaskStillCurrent(taskID) else { return }
-                    if outcome == nil && streamExecutedCount > 0 {
+                    if outcome == nil && draftStreamRunner?.beganExecution == true {
                         state.phase = .sleeping
                         WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+                        state.showReply("The stream stopped during an action. Check the result before trying again.", autoHideAfter: 5.5)
                         return
                     }
                     promotedDraftOutcome = outcome
@@ -4325,6 +4326,9 @@ public final class JarvisOrchestrator {
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
 
+        // Cancellation during the first write or its readback leaves executedCount
+        // at zero. That is not proof that replaying the command is safe.
+        private(set) var beganExecution = false
         private(set) var executedCount = 0
         private(set) var readOnlyForObservation = true
         private(set) var results: [String] = []
@@ -4510,6 +4514,7 @@ public final class JarvisOrchestrator {
                         let known: (pid: pid_t, appName: String, bundleID: String)? = target.pid > 0
                             ? (target.pid, target.app, target.bundle)
                             : nil
+                        self.beganExecution = true
                         let res = await self.orchestrator.executeSingle(
                             action,
                             frame: self.frame,
@@ -4600,6 +4605,7 @@ public final class JarvisOrchestrator {
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                     }
                     let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
+                    beganExecution = true
                     let res = await orchestrator.executeSingle(
                         action,
                         frame: frame,
