@@ -85,9 +85,11 @@ final class TextInteractionEngine: Sendable {
     }
 
     func validate(_ receipt: TextEditReceipt) -> Bool {
-        guard isCurrent(receipt.target),
+        guard !Task.isCancelled, isCurrent(receipt.target),
               readback(receipt.target)?.stamp == receipt.stamp else { return false }
-        return isCurrent(receipt.target)
+        // Stop can arrive during either blocking AX probe. Don't authorize a
+        // dependent Return or Undo just because the field still matches.
+        return isCurrent(receipt.target) && !Task.isCancelled
     }
 
     /// An explicit Undo click itself invalidates the original input revision.
