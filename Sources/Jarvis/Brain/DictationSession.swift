@@ -9,7 +9,14 @@ public enum DictationMode: Equatable, Sendable {
 /// control's label (e.g. "Search chat" is not the "chat" composer).
 enum DictationField {
     static func matches(_ name: String, role: String, label: String) -> Bool {
-        let role = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        // Snapshots encode role/subrole, whereas live hit tests pass the
+        // effective role. Accept only the subroles DictationTarget recognizes.
+        var role = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        switch role {
+        case "TextField/SearchField", "ComboBox/SearchField": role = "SearchField"
+        case "TextArea/ContentEditable", "TextField/ContentEditable": role = "ContentEditable"
+        default: break
+        }
         guard ["TextField", "TextArea", "SearchField", "ComboBox", "ContentEditable"].contains(role) else {
             return false
         }
