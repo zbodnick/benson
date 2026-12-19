@@ -64,10 +64,12 @@ enum LocalEffectProbe {
         dispatch: @Sendable () -> Bool?
     ) async -> EffectOutcome? {
         let revision = InputInjector.shared.userInputRevision
-        guard !Task.isCancelled, let app = NSWorkspace.shared.frontmostApplication,
+        guard !Task.isCancelled, !InputInjector.shared.isSecureInputActive(),
+              let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier == pid, allowed(app, privacy: privacy, excluded: excluded) else { return nil }
         let before = effect.kind == .menu ? nil : baseline(pid, effect.kind)
-        guard !Task.isCancelled, frontPID == pid, InputInjector.shared.userInputRevision == revision,
+        guard !Task.isCancelled, !InputInjector.shared.isSecureInputActive(),
+              frontPID == pid, InputInjector.shared.userInputRevision == revision,
               let accepted = dispatch() else { return nil }
         guard accepted else { return .uncertain }
         guard let before else { return .dispatched }

@@ -118,6 +118,22 @@ final class LocalEffectTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testShortcutReturnStopsSuffixAndRemainsConsumedAcrossObservation() {
+        var effects = ExpectedEffects<Int>()
+        effects.verified(1)
+        effects.consumeSubmit()
+        let submit = LocalEffect(.submit)
+        effects.record(op: "local", failed: false, point: nil, mutatingUI: true,
+                       unconfirmedEffect: EffectOutcome.dispatched.unconfirmed(submit))
+        XCTAssertTrue(effects.needsObservation)
+        effects.observedDesktop()
+        XCTAssertTrue(effects.submitted)
+        XCTAssertTrue(effects.wouldReplay(submit))
+        effects.verified(2)
+        XCTAssertFalse(effects.submitted)
+        XCTAssertFalse(effects.wouldReplay(submit))
+    }
+
     func testFeedbackDoesNotContainSensitiveTargets() {
         for effect in [LocalEffect(.navigation, target: "https://example.org?private"), LocalEffect.menu("File > Private")] {
             let feedback = [EffectOutcome.observed, .dispatched, .uncertain].map { $0.detail(for: effect) }

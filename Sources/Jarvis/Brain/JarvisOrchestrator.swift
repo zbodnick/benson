@@ -3803,8 +3803,11 @@ public final class JarvisOrchestrator {
                 )
                 if result.failed || result.userCancelled {
                     stopForUnconfirmedAction(taskID: taskID, detail: result.detail)
+                    return ("", nil)
                 }
-                return ("", nil)
+                // Saved shortcuts share the same observation barrier as a
+                // streamed plan. Return dispatch does not confirm delivery.
+                return (localReply(result), nil)
             }
             await runTier0KeyAction { InputInjector.shared.pressKey("return") }
             return ("", nil)
@@ -5860,15 +5863,18 @@ public final class JarvisOrchestrator {
                 return await windowShortcut(chord, effect: effect, pid: expectedPID, privacy: privacyOn, excluded: excludedApps)
             }
             let dependentSubmit = isReturn && effects.edit != nil
+            let revision = InputInjector.shared.userInputRevision
             if dependentSubmit { effects.consumeSubmit() }
             let ok = await TextStep.perform {
-                guard !Task.isCancelled else { return false }
+                guard !Task.isCancelled, !InputInjector.shared.isSecureInputActive(),
+                      expectedPID > 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
+                      InputInjector.shared.userInputRevision == revision else { return false }
                 return isKey ? InputInjector.shared.pressKey(first) : InputInjector.shared.pressHotkey(chord)
             }
             if dependentSubmit {
                 return SingleExecResult(LocalEffect(.submit), ok ? .dispatched : .uncertain)
             }
-            return SingleExecResult(ok ? "Key dispatched; application outcome not verified." : "unknown key", failed: !ok)
+            return SingleExecResult(ok ? "Key dispatched; application outcome not verified." : "Key unavailable or target changed.", failed: !ok)
 
         case "open_app":
             guard let target = a.target else { return SingleExecResult("missing target", failed: true) }
