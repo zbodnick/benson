@@ -791,8 +791,7 @@ private enum AudioCallbackBridge {
     }
 }
 
-/// Safe, zero-LLM destination detected mid-sentence while the user is still speaking
-/// (e.g. "open X and go check my latest post" -> focuses/opens X immediately before speech ends).
+/// Read-only destination hint. The final command determines whether to navigate.
 public enum SpeculativeTarget: Equatable, Sendable {
     case app(String)
     case url(String, label: String)
@@ -1070,7 +1069,7 @@ public enum SmartDictationCleaner {
 /// Minimal-RAM (<45 MB) Apple Speech + local Acoustic VAD wake-word & command listener:
 /// - Adaptive RMS+ZCR VAD + `endAudio()` flush (~280–380 ms EOS-to-text instead of 1–2s!)
 /// - Live streaming dictation ("type in the chat what's up guys" types words live AS you speak, $0)
-/// - Skydive-style speculative mid-speech pre-launch & 200 ms early draft dispatch (cancels cleanly if you keep talking)
+/// - Mid-speech perception hints and cancellable early draft dispatch
 /// - Ignores pure punctuation/casing edits so timers never falsely reset
 /// - Fires `onCommandReady` BEFORE deferring STT session restart (shaves 20–40 ms off critical path)
 @MainActor
@@ -2408,7 +2407,7 @@ public final class WakeAndSTTManager {
             handleTranscript(update.text, isFinal: false)
         }
 
-        // Next-word `guess` pre-open boost: only fire when Earlybird's latest committed words AND predicted continuation are confident.
+        // Only prepare a destination hint when both the committed words and continuation are confident.
         if isCommandActive,
            !isSteeringCapture,
            !isCapturingSmartDictation,
@@ -2753,7 +2752,7 @@ public final class WakeAndSTTManager {
                     processLiveScrollPartial(cmd, fullText: fullText)
                 }
 
-                // Skydive-style mid-speech pre-launch for apps/websites (only when multi-word continuation is confident)
+                // Prepare a destination hint only when multi-word continuation is confident.
                 if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeTarget,
                    Self.isEarlybirdConfidentForSpeculativePreOpen(latestEarlybirdUpdate),
                    let target = Self.extractSpeculativeTarget(from: cmd) {
@@ -4343,7 +4342,7 @@ public final class WakeAndSTTManager {
     }
 
     /// Resolve a clean website name, explicit public domain, or app name into a safe `SpeculativeTarget`.
-    /// Shared by BOTH mid-speech pre-launch AND Tier-0 `open <site/app>` (~25 ms, $0)!
+    /// Shared by read-only mid-speech preparation and Tier-0 `open <site/app>`.
     public nonisolated static func resolveSiteOrAppTarget(for rawName: String) -> SpeculativeTarget? {
         let edgeTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
         let rawTarget = rawName.lowercased().trimmingCharacters(in: edgeTrim)
@@ -4433,8 +4432,7 @@ public final class WakeAndSTTManager {
         pattern: #"^(?:please\s+|can you\s+|could you\s+|would you\s+|i want you to\s+)?(?:open up|open|go onto|go on|go to|head to|navigate to|take me to|switch to|pull up|bring up|launch|start|visit|get on)\s+(?:the\s+|my\s+)?([a-z0-9.\-]+(?:\s+[a-z0-9.\-]+)?)\s+\S+"#
     )).map(STTRegex.init)
 
-    /// Gates mid-speech speculative pre-opening so low-confidence Earlybird partial drafts (e.g. "no..." -> "Notes")
-    /// don't jump focus away before the user finishes speaking. Returns `true` when Earlybird is not active (`nil`).
+    /// Avoid unnecessary reads on uncertain partials. Returns true without Earlybird.
     public nonisolated static func isEarlybirdConfidentForSpeculativePreOpen(_ update: EarlybirdUpdate?) -> Bool {
         guard let update else { return true }
         let tail = update.words.suffix(2)
@@ -4460,7 +4458,7 @@ public final class WakeAndSTTManager {
             }
         }
 
-        // 2. Also pre-open known site/app ONLY once followed by a continuation word (e.g. "pull up youtube search...")
+        // 2. Recognize a known site/app only once followed by a continuation word.
         // Standalone "open youtube" stays fast via Tier-0 (~25 ms) without prematurely pulling browser focus mid-sentence!
         if let rx = Self.speculativeDirectRegex?.regex,
            let match = rx.firstMatch(in: low, range: fullRange),
