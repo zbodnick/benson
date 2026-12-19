@@ -125,6 +125,7 @@ private final class AudioRequestBox: @unchecked Sendable {
     private var hpPrevOut: Float = 0
     private var speechActive: Bool = false
     private var lastSpeechAt: CFAbsoluteTime = 0
+    private var lastMeasuredVoice: CFAbsoluteTime = 0
     private var lastRmsSpeechAt: CFAbsoluteTime = 0
     private var prevSileroVoiceActive: Bool = false
     private var lastResumeNotifyAt: CFAbsoluteTime = 0
@@ -233,10 +234,22 @@ private final class AudioRequestBox: @unchecked Sendable {
         }
     }
 
+    func speechTiming() -> InteractionTrace.Speech? {
+        guard InteractionTrace.enabled else { return nil }
+        return lock.withLock {
+            let now = ContinuousClock.now
+            let age = CFAbsoluteTimeGetCurrent() - lastSpeechAt
+            // Never charge an earlier command's acoustic tail to a silent trigger.
+            let valid = lastSpeechAt > lastMeasuredVoice && age >= 0 && age <= 5
+            return InteractionTrace.Speech(commit: now, endpoint: valid ? now - .seconds(age) : nil)
+        }
+    }
+
     /// Stamp the current ring-buffer position after a command finishes/cancels so the next
     /// command's pre-roll never reaches back into prior-command audio (even when TTS replies are off).
     func markCommandCommitted() {
         lock.withLock {
+            lastMeasuredVoice = CFAbsoluteTimeGetCurrent()
             lastCommittedCursor = max(lastCommittedCursor, pcmRing.totalWritten)
             if lastSpeechOnsetCursor < lastCommittedCursor {
                 lastSpeechOnsetCursor = lastCommittedCursor
@@ -3079,7 +3092,9 @@ public final class WakeAndSTTManager {
         }
     }
 
-    private func dispatchFinalText(_ text: String, openSession: Bool, smartID: UUID?) {
+    private func dispatchFinalText(
+        _ text: String, openSession: Bool, smartID: UUID?, timing: InteractionTrace.Speech?
+    ) {
         if let smartID {
             guard smartID == smartDictationID else { return }
             let cleaned = SmartDictationCleaner.clean(text)
@@ -3088,7 +3103,9 @@ public final class WakeAndSTTManager {
             if !cleaned.isEmpty { onDictationDelta?(smartID, cleaned) }
             onDictationEnd?(smartID)
         } else {
-            self.onCommandReady?(text, openSession)
+            InteractionTrace.$speech.withValue(timing) {
+                self.onCommandReady?(text, openSession)
+            }
         }
     }
 
@@ -3171,6 +3188,7 @@ public final class WakeAndSTTManager {
     }
 
     private func commitCommand() {
+        let timing = requestBox.speechTiming()
         silenceTimer?.cancel()
         silenceTimer = nil
         resetSmartTurnPauseState(clearAudio: true)
@@ -3627,7 +3645,7 @@ public final class WakeAndSTTManager {
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(chosen.text, openSession: fromOpenSession, smartID: smartID)
+                    self.dispatchFinalText(chosen.text, openSession: fromOpenSession, smartID: smartID, timing: timing)
                 } else {
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     let resolvedWordCount = resolvedCmd.split(whereSeparator: { $0.isWhitespace }).count
@@ -3665,7 +3683,7 @@ public final class WakeAndSTTManager {
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, smartID: smartID)
+                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, smartID: smartID, timing: timing)
                 }
             }
         } else if let backend = activeRefinementBackend(forLocalTranscript: cmd), !pcmSnapshot.isEmpty {
@@ -3779,7 +3797,7 @@ public final class WakeAndSTTManager {
                 self.isCommittingCommand = false
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, smartID: smartID)
+                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, smartID: smartID, timing: timing)
             }
         } else if let verifyTask = speakerVerifyTask {
             isCommittingCommand = true
@@ -3813,13 +3831,13 @@ public final class WakeAndSTTManager {
                 if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd.count) characters") }
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)
+                self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID, timing: timing)
             }
         } else {
             if !wasSmart { AppState.shared.appendLog("STT (cmd): \(cmd.count) characters") }
             lastCommittedWAVData = wavForDecision
             adaptSpeakerIfEligible()
-            self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID)
+            self.dispatchFinalText(cmd, openSession: fromOpenSession, smartID: smartID, timing: timing)
         }
 
         if !usingModernAnalyzer && !usedEarlybird {

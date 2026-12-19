@@ -270,6 +270,7 @@ public final class JarvisOrchestrator {
     private var activeTask: Task<Void, Never>?
     private var activeTaskID: UUID = UUID()
     private var effects = ExpectedEffects<TextEditReceipt>()
+    private var activeTrace: InteractionTrace?
     private var activeStreamRunner: LiveStreamBatchRunner?
     private var activeWaitTask: Task<Void, Never>?
     private var steeringTriageTask: Task<Void, Never>?
@@ -810,6 +811,9 @@ public final class JarvisOrchestrator {
                 reasoningEffort: policy.effort
             )
 
+            let trace = InteractionTrace.begin(.draft)
+            trace?.count(.modelRequest)
+            defer { trace?.finish() }
             guard let llmResult = try? await route.client.executePlanStreaming(payload, onActionReady: { step in
                 bridge.onStep(step)
                 if !fromOpenSession || policy.jevKey != nil { readiness.finish() }
@@ -817,6 +821,8 @@ public final class JarvisOrchestrator {
                 bridge.cancel()
                 return nil
             }
+            trace?.response(ms: llmResult.latencyMs, usd: llmResult.usage?.estimatedUSD)
+            trace?.outcome(.prepared)
             return SpeculativeDraftOutcome(
                 llmResult: llmResult,
                 perception: perception,
@@ -1100,6 +1106,7 @@ public final class JarvisOrchestrator {
     }
 
     public func handleUserCommand(_ command: String, fromOpenSession: Bool = false, untrustedOrigin: Bool = false) {
+        let received = ContinuousClock.now
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -1188,25 +1195,33 @@ public final class JarvisOrchestrator {
 
         let taskID = UUID()
         activeTaskID = taskID
+        let trace = InteractionTrace.begin(
+            untrustedOrigin ? .automatic : (InteractionTrace.speech == nil ? .command : .voice), at: received
+        )
+        activeTrace = trace
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                trace?.finish()
                 if self.activeTaskID == taskID {
+                    self.activeTrace = nil
                     self.effects = ExpectedEffects()
                     self.activeTask = nil
                     self.activeStreamRunner = nil
                 }
             }
-            await self.runCommandPipeline(
-                trimmed,
-                taskID: taskID,
-                fromOpenSession: fromOpenSession,
-                untrustedOrigin: untrustedOrigin,
-                commandWAV: commandWAV,
-                matchingDraft: matchingDraft,
-                preparation: pendingWarmPerception,
-                shouldSettleScroll: recentlyScrolled
-            )
+            await InteractionTrace.$current.withValue(trace) {
+                await self.runCommandPipeline(
+                    trimmed,
+                    taskID: taskID,
+                    fromOpenSession: fromOpenSession,
+                    untrustedOrigin: untrustedOrigin,
+                    commandWAV: commandWAV,
+                    matchingDraft: matchingDraft,
+                    preparation: pendingWarmPerception,
+                    shouldSettleScroll: recentlyScrolled
+                )
+            }
         }
     }
 
@@ -1410,6 +1425,8 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        activeTrace?.stopping()
+        activeTrace = nil
         effects = ExpectedEffects()
         activeTaskID = UUID()
         activeWaitTask?.cancel()
@@ -1500,7 +1517,9 @@ public final class JarvisOrchestrator {
             taskID: taskID,
             preparation: preparation
         )
+        InteractionTrace.current?.record(.localLookup, since: start)
         if let localReply = fastPath.reply {
+            InteractionTrace.current?.outcome(.local)
             cancelDraftIfUnused()
             guard isTaskStillCurrent(taskID) else { return }
             let ms = elapsedMs(since: start, clock: clock)
@@ -1609,6 +1628,8 @@ public final class JarvisOrchestrator {
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
+            InteractionTrace.current?.count(.turn)
+            var usedDraft = false
             effects.observedDesktop()
             // Keep open-session Turn 1 silent ONLY while optional fast triage checks for side chatter;
             // otherwise show the Thinking orb IMMEDIATELY so Benson never looks stuck or invisible!
@@ -1631,6 +1652,7 @@ public final class JarvisOrchestrator {
                 }
                 if readyDraft == nil {
                     PredictionMetric.rejected.record(draft.request)
+                    InteractionTrace.current?.count(.rejectedDraft)
                     draft.cancel()
                 }
                 guard isTaskStillCurrent(taskID) else { return }
@@ -1665,6 +1687,9 @@ public final class JarvisOrchestrator {
             if turn == 1, let draft = matchingDraft {
                 if let perception = readyDraft {
                     PredictionMetric.promoted.record(draft.request)
+                    InteractionTrace.current?.count(.preparedPlan)
+                    InteractionTrace.current?.count(.reusedAX)
+                    if perception.frame != nil { InteractionTrace.current?.count(.reusedFrame) }
                     let allowDraftStreaming = !fromOpenSession || draft.policy.jevKey != nil
                     var draftStreamRunner: LiveStreamBatchRunner? = nil
                     if allowDraftStreaming {
@@ -1712,6 +1737,7 @@ public final class JarvisOrchestrator {
                         return
                     }
                     promotedDraftOutcome = outcome
+                    usedDraft = outcome != nil
                 }
             }
 
@@ -1808,6 +1834,7 @@ public final class JarvisOrchestrator {
                 )
                 activeStreamRunner = streamRunner
                 do {
+                    InteractionTrace.current?.count(.modelRequest)
                     llmResult = try await route.client.executePlanStreaming(
                         payload,
                         onActionReady: { step in
@@ -1985,6 +2012,8 @@ public final class JarvisOrchestrator {
                 let capturedHasWarmAXAndCDP = warmContext != nil
                 let capturedWarmFrame = warmImage?.frame
                 let capturedHasWarmFrame = capturedWarmFrame != nil
+                if capturedWarmDesktop != nil { InteractionTrace.current?.count(.reusedAX) }
+                if capturedHasWarmFrame || skipDuplicateImage { InteractionTrace.current?.count(.reusedFrame) }
 
                 let needsWinHint = (enableCDP && isBrowserFront && !capturedHasWarmAXAndCDP)
                     || (!skipDuplicateImage && !(capturedHasWarmFrame && explicitZoom == nil) && preVision && (effectivePreferWindowCrop || retinaCenter != nil || isMultiMonitor))
@@ -2283,6 +2312,7 @@ public final class JarvisOrchestrator {
                     let client = route.client
                     let specTask = Task<Result<LLMResponseResult, Error>, Never> {
                         do {
+                            InteractionTrace.current?.count(.modelRequest)
                             let res = try await client.executePlanStreaming(
                                 payload,
                                 onActionReady: { step in
@@ -2407,6 +2437,7 @@ public final class JarvisOrchestrator {
                         initiallyAllowed: allowMidStreamExec && !Self.looksLikeAnnotateCommand(command)
                     )
                     do {
+                        InteractionTrace.current?.count(.modelRequest)
                         llmResult = try await route.client.executePlanStreaming(
                             payload,
                             onActionReady: { step in
@@ -2475,6 +2506,9 @@ public final class JarvisOrchestrator {
 
             guard isTaskStillCurrent(taskID) else { return }
             state.lastLatencyMs = llmResult.latencyMs
+            if !usedDraft {
+                InteractionTrace.current?.response(ms: llmResult.latencyMs, usd: llmResult.usage?.estimatedUSD)
+            }
             lastLLMCallAt = Date()
             if let usage = llmResult.usage {
                 state.recordUsage(
@@ -2489,6 +2523,7 @@ public final class JarvisOrchestrator {
 
             // 1. User was talking to someone else or speaking hypothetically ABOUT Jarvis -> ignore cleanly & drop from memory!
             if plan.ignore {
+                InteractionTrace.current?.outcome(.ignored)
                 if didStreamSay { state.dismissReply() }
                 if sessionMessages.count > prevSessionCount {
                     sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
@@ -2771,6 +2806,7 @@ public final class JarvisOrchestrator {
             }
 
             if plan.done && !mustObserveNext {
+                InteractionTrace.current?.outcome(.planned)
                 let totalMs = elapsedMs(since: start, clock: clock)
                 state.lastLatencyMs = totalMs
                 if !state.isScreenRecording && (state.screenRecordingCountdown ?? 0) == 0 {
@@ -2814,6 +2850,8 @@ public final class JarvisOrchestrator {
                 && plan.actions.allSatisfy { Self.unchangedSkipEligibleOps.contains($0.op) }
 
             let appIsVisual = Self.visualFirstApps.contains(desktop.appName.lowercased())
+            let settleStart = ContinuousClock.now
+            defer { InteractionTrace.current?.record(.settle, since: settleStart) }
             if ranNavigationOrSearch {
                 let openedVisual = plan.actions.contains { $0.op == "open_app" || $0.op == "open_url" }
                 if openedVisual {
@@ -3034,6 +3072,7 @@ public final class JarvisOrchestrator {
             return
         }
         ScreenVisionEngine.shared.invalidateBufferedFrame()
+        InteractionTrace.current?.count(.attempted)
         await Task.detached(priority: .high) {
             block()
         }.value
@@ -3069,6 +3108,7 @@ public final class JarvisOrchestrator {
                     appName: name, bundleID: bundle, userExcludedApps: excluded
                   ) else { return "Browser excluded by Privacy Shield." }
             let revision = InputInjector.shared.userInputRevision
+            InteractionTrace.current?.count(.attempted)
             let sent = await TextStep.perform {
                 let input = InputInjector.shared
                 guard !Task.isCancelled, !input.isSecureInputActive(),
@@ -3085,6 +3125,7 @@ public final class JarvisOrchestrator {
             ) {
                 return "Browser excluded by Privacy Shield."
             }
+            InteractionTrace.current?.count(.attempted)
             let result = await SystemToolsEngine.shared.openURL(
                 url.absoluteString,
                 allowTabReuse: plan == .navigate(url) && state.enableShellAndAppleScript,
@@ -3093,7 +3134,10 @@ public final class JarvisOrchestrator {
             )
             // After dispatch, never hand a possibly completed navigation back to
             // the model for a second attempt.
-            guard result.ok else { return "Couldn't confirm navigation. Check the browser." }
+            guard result.ok else {
+                InteractionTrace.current?.outcome(.uncertain)
+                return "Couldn't confirm navigation. Check the browser."
+            }
             ScreenVisionEngine.shared.invalidateBufferedFrame()
             if let taskID, !isTaskStillCurrent(taskID) { return "" }
             sessionWebTainted = true
@@ -3183,9 +3227,12 @@ public final class JarvisOrchestrator {
                 allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacy
             ) == nil else { return ("I couldn’t safely revise this draft.", nil) }
             ScreenVisionEngine.shared.invalidateBufferedFrame()
+            InteractionTrace.current?.count(.attempted)
             let result = await TextStep.perform {
                 TextInteractionEngine.shared.reviseDraft(receipt, value: replacement, privacy: privacy, excluded: excluded)
             }
+            if result.verified { InteractionTrace.current?.count(.verifiedEdit) }
+            else { InteractionTrace.current?.outcome(.uncertain) }
             guard !Task.isCancelled else { return ("", nil) }
             if result.dispatched { journal.clear() }
             return (result.verified ? "" : result.detail, nil)
@@ -3666,6 +3713,7 @@ public final class JarvisOrchestrator {
                 let token = InputInjector.shared.beginAgentActing()
                 defer { InputInjector.shared.endAgentActing(token: token) }
                 ScreenVisionEngine.shared.invalidateBufferedFrame()
+                InteractionTrace.current?.count(.attempted)
                 let edit = await TextStep.perform {
                     TextStep.edit(txt, mode: .insert, pid: frontPID, privacy: privacyOn, excluded: excludedApps)
                 }
@@ -3675,6 +3723,7 @@ public final class JarvisOrchestrator {
                     if let taskID { stopForUnconfirmedEdit(taskID: taskID, detail: detail) }
                     return (detail, nil)
                 }
+                InteractionTrace.current?.count(.verifiedEdit)
                 ActionJournal.shared.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
                 ActionJournal.shared.recordEdit(receipt, charCount: txt.count, replacement: false)
                 if let summary = ActionJournal.shared.finishTask() {
@@ -3727,6 +3776,7 @@ public final class JarvisOrchestrator {
                         if !untrustedOrigin, let host = URL(string: urlStr)?.host?.lowercased() {
                             allowedWebHosts.insert(host)
                         }
+                        InteractionTrace.current?.count(.attempted)
                         let res = await SystemToolsEngine.shared.openURL(
                             urlStr,
                             allowTabReuse: state.enableShellAndAppleScript,
@@ -3754,6 +3804,7 @@ public final class JarvisOrchestrator {
                     privacyShieldEnabled: privacyOn
                 ) == nil {
                     let wasAlreadyRunning = Self.isAppCurrentlyRunning(named: canonical)
+                    InteractionTrace.current?.count(.attempted)
                     let res = await SystemToolsEngine.shared.openApp(canonical, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
                     if res.ok {
                         Task { @MainActor [weak self] in
@@ -3952,6 +4003,7 @@ public final class JarvisOrchestrator {
                        let desktop = await preparation.ax.result(until: preparation.request.deadline),
                        await validate(preparation.request, desktop: desktop) != .miss {
                         reusedWarmSnap = desktop
+                        InteractionTrace.current?.count(.reusedAX)
                         PredictionMetric.contextOnly.record(preparation.request)
                     }
                     let snap: DesktopContextSnapshot
@@ -4134,6 +4186,7 @@ public final class JarvisOrchestrator {
             return SingleExecResult(edit?.detail ?? TextStep.unavailable, failed: true)
         }
         effects.verified(receipt)
+        InteractionTrace.current?.count(.verifiedEdit)
         ActionJournal.shared.recordEdit(receipt, charCount: count, replacement: replacement)
         return SingleExecResult(edit.detail)
     }
@@ -4143,6 +4196,7 @@ public final class JarvisOrchestrator {
     // an edit that the app might already have accepted.
     private func stopForUnconfirmedEdit(taskID: UUID, detail: String) {
         guard isTaskStillCurrent(taskID) else { return }
+        activeTrace?.outcome(.uncertain)
         activeTask?.cancel()
         let state = AppState.shared
         state.phase = .sleeping
@@ -4466,7 +4520,7 @@ public final class JarvisOrchestrator {
                     orchestrator.stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
                     return
                 }
-                if exec.failed { anyActionFailed = true }
+                if exec.failed { anyActionFailed = true; InteractionTrace.current?.count(.failedStep) }
                 if exec.roiUnchanged { roiUnchanged = true }
                 if let pt = exec.clickedPoint { lastClickPoint = pt }
                 if !wasWebTainted {
@@ -4882,7 +4936,7 @@ public final class JarvisOrchestrator {
             if (action.op == "annotate" || action.op == "draw") && !exec.failed {
                 didClearInlineDrawings = true
             }
-            if exec.failed { anyActionFailed = true }
+            if exec.failed { anyActionFailed = true; InteractionTrace.current?.count(.failedStep) }
             if exec.failed && TextStep.isEdit(action.op) {
                 stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
                 break
@@ -4938,6 +4992,9 @@ public final class JarvisOrchestrator {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
 
+        let executionStart = ContinuousClock.now
+        defer { InteractionTrace.current?.record(.execution, since: executionStart) }
+        if Self.isScreenMutatingOp(a.op) { InteractionTrace.current?.count(.attempted) }
         let chord = a.op == "key" ? [a.key ?? ""] : (a.op == "hotkey" ? a.keys ?? [] : [])
         let isReturn = ExpectedEffects<TextEditReceipt>.isReturn(chord)
         if let taskID, isReturn, effects.submitted {
@@ -5829,7 +5886,14 @@ public final class JarvisOrchestrator {
         excludedAppNames: Set<String>,
         privacyShieldEnabled: Bool = true
     ) async -> DesktopContextSnapshot {
-        await Task.detached(priority: .high) {
+        let began = ContinuousClock.now
+        let background = InteractionTrace.current == nil ? InteractionTrace.begin(.preparation) : nil
+        defer {
+            (InteractionTrace.current ?? background)?.record(.ax, since: began)
+            background?.outcome(.prepared)
+            background?.finish()
+        }
+        return await Task.detached(priority: .high) {
             AccessibilityEngine.shared.captureFrontmostSnapshot(
                 maxElements: maxElements,
                 excludedAppNames: excludedAppNames,
@@ -6166,6 +6230,13 @@ public final class JarvisOrchestrator {
         maxWidth: Int = 1280
     ) async -> CapturedFrame? {
         guard needed else { return nil }
+        let began = ContinuousClock.now
+        let background = InteractionTrace.current == nil ? InteractionTrace.begin(.preparation) : nil
+        defer {
+            (InteractionTrace.current ?? background)?.record(.frame, since: began)
+            background?.outcome(.prepared)
+            background?.finish()
+        }
         return try? await ScreenVisionEngine.shared.captureActiveContext(
             preferActiveWindow: preferActiveWindow,
             frontmostPID: frontmostPID,

@@ -1078,6 +1078,8 @@ public final class SafetyGate {
 
         // Flush buffered STT transcript and arm a 350ms guard so stale words from earlier turns
         // can NEVER auto-approve a confirmation prompt.
+        let confirmationStart = ContinuousClock.now
+        defer { InteractionTrace.current?.record(.confirmation, since: confirmationStart) }
         WakeAndSTTManager.shared.resetForConfirmation()
 
         pendingRiskForSessionAllow = risk
