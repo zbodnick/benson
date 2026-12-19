@@ -46,14 +46,17 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         WakeAndSTTManager.shared.onPerceptionWarmup = { partialCommand in
             JarvisOrchestrator.shared.warmTurn1Perception(partialCommand: partialCommand)
         }
-        WakeAndSTTManager.shared.onLiveDictationStart = { targetBox in
-            JarvisOrchestrator.shared.startLiveDictation(targetBox: targetBox)
+        WakeAndSTTManager.shared.onDictationStart = { id, mode in
+            JarvisOrchestrator.shared.startDictation(id: id, mode: mode)
         }
-        WakeAndSTTManager.shared.onLiveDictationDelta = { delta in
-            JarvisOrchestrator.shared.appendLiveDictationDelta(delta)
+        WakeAndSTTManager.shared.onDictationDelta = { id, delta in
+            JarvisOrchestrator.shared.appendDictationDelta(delta, id: id)
         }
-        WakeAndSTTManager.shared.onLiveDictationEnd = {
-            JarvisOrchestrator.shared.finishLiveDictation()
+        WakeAndSTTManager.shared.onDictationEnd = { id in
+            JarvisOrchestrator.shared.finishDictation(id: id)
+        }
+        WakeAndSTTManager.shared.onDictationCancel = { id in
+            JarvisOrchestrator.shared.cancelDictation(id: id)
         }
         WakeAndSTTManager.shared.onLiveScroll = { step in
             JarvisOrchestrator.shared.performLiveScroll(step)
@@ -66,9 +69,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
         WakeAndSTTManager.shared.onConfirmationDecision = { approved in
             SafetyGate.shared.resolveConfirmation(approved: approved)
-        }
-        WakeAndSTTManager.shared.onSmartDictationReady = { cleaned in
-            JarvisOrchestrator.shared.handleSmartDictation(cleaned)
         }
         WakeAndSTTManager.shared.onListeningVoiceLevel = { level in
             VoiceMeterState.shared.update(level)

@@ -33,12 +33,16 @@ public final class ActionJournal {
     private var currentCommand: String?
     private var currentEntries: [ReversibleEntry] = []
     public private(set) var lastCompletedTask: TaskSnapshot?
+    // Receipts are process-local; never serialize them with task metadata.
+    private var currentEdits: [Int: TextEditReceipt] = [:]
+    private var completedEdits: [Int: TextEditReceipt] = [:]
 
     private init() {}
 
     public func beginTask(command: String, priorFrontmostBundleID: String?, priorFrontmostName: String?) {
         currentCommand = command
         currentEntries = []
+        currentEdits = [:]
         if let bid = priorFrontmostBundleID, !bid.isEmpty,
            !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) {
             currentEntries.append(.switchedFromApp(bundleID: bid, appName: priorFrontmostName ?? ""))
@@ -55,12 +59,22 @@ public final class ActionJournal {
         currentEntries.append(entry)
     }
 
+    func recordEdit(_ receipt: TextEditReceipt, charCount: Int, replacement: Bool) {
+        guard currentCommand != nil, receipt.canUndo else { return }
+        currentEdits[currentEntries.count] = receipt
+        let bundleID = receipt.target.bundleID
+        record(replacement
+            ? .replacedSelection(charCount: charCount, bundleID: bundleID)
+            : .typedText(charCount: charCount, bundleID: bundleID))
+    }
+
     /// Finalize the active task; returns a concise summary if at least one mutating reversible action occurred.
     @discardableResult
     public func finishTask() -> String? {
         defer {
             currentCommand = nil
             currentEntries = []
+            currentEdits = [:]
         }
         guard let cmd = currentCommand else { return nil }
         let hasMutating = currentEntries.contains { entry in
@@ -72,12 +86,15 @@ public final class ActionJournal {
         guard hasMutating else { return nil }
         let snap = TaskSnapshot(command: cmd, entries: currentEntries, finishedAt: Date())
         lastCompletedTask = snap
+        completedEdits = currentEdits
         return Self.summarize(entries: snap.entries)
     }
 
     public func clear() {
         currentCommand = nil
         currentEntries = []
+        currentEdits = [:]
+        completedEdits = [:]
         lastCompletedTask = nil
     }
 
@@ -131,13 +148,16 @@ public final class ActionJournal {
             return "Nothing recent to undo."
         }
         lastCompletedTask = nil
+        let receipts = completedEdits
+        completedEdits = [:]
         AppState.shared.canUndoLastTask = false
 
         var undoneParts: [String] = []
         var priorBundleToRestore: String? = nil
         var restoredClipboard = false
 
-        for entry in snap.entries.reversed() {
+        var skippedEdit = false
+        for (index, entry) in snap.entries.enumerated().reversed() {
             switch entry {
             case .openedURL(let url):
                 let res = await SystemToolsEngine.shared.closeBrowserTab(
@@ -148,22 +168,17 @@ public final class ActionJournal {
                 if res.ok {
                     undoneParts.append("closed tab")
                 }
-            case .typedText(_, let bundleID), .replacedSelection(_, let bundleID):
-                if let bid = bundleID, !bid.isEmpty {
-                    guard !PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bid) else { continue }
-                    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != bid {
-                        guard let targetApp = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first else {
-                            continue
-                        }
-                        _ = targetApp.activate(options: [])
-                        try? await Task.sleep(nanoseconds: 80_000_000)
-                    }
+            case .typedText, .replacedSelection:
+                guard let receipt = receipts[index], Date().timeIntervalSince(snap.finishedAt) < 60,
+                      await TextStep.perform({
+                          !Task.isCancelled && TextInteractionEngine.shared.validateForUndo(receipt)
+                              && InputInjector.shared.pressHotkey(["cmd", "z"])
+                      }) else {
+                    skippedEdit = true
+                    continue
                 }
-                _ = await Task.detached(priority: .high) {
-                    InputInjector.shared.pressHotkey(["cmd", "z"])
-                }.value
                 try? await Task.sleep(nanoseconds: 60_000_000)
-                undoneParts.append("reverted typing")
+                undoneParts.append("requested text undo")
             case .modifiedClipboard(let previous):
                 if !restoredClipboard {
                     restoredClipboard = true
@@ -183,11 +198,10 @@ public final class ActionJournal {
             undoneParts.append("restored \(app.localizedName ?? "previous app")")
         }
 
-        if undoneParts.isEmpty {
-            return "Rewound previous step."
-        }
+        if skippedEdit { undoneParts.append("skipped text without a matching recent edit") }
+        if undoneParts.isEmpty { return "Nothing could be undone." }
         let unique = Array(NSOrderedSet(array: undoneParts)) as? [String] ?? undoneParts
-        return "Undid: " + unique.joined(separator: ", ") + "."
+        return "Rewind: " + unique.joined(separator: ", ") + "."
     }
 }
 

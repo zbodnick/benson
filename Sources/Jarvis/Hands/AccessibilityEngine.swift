@@ -330,8 +330,8 @@ private final class AXStaticAttrs: @unchecked Sendable {
     let hitTestAttrs: CFArray
     let hitTestCount: Int = 5
 
-    let selectedTextAttrs: CFArray
-    let selectedTextCount: Int = 5
+    let selectionMetadata: CFArray
+    let selectionMetadataCount: Int = 7
 
     let focusedInputAttrs: CFArray
     let focusedInputCount: Int = 3
@@ -384,15 +384,17 @@ private final class AXStaticAttrs: @unchecked Sendable {
             kAXTitleAttribute as CFString,
             kAXDescriptionAttribute as CFString,
             kAXHelpAttribute as CFString,
-            kAXValueAttribute as CFString
+            kAXSubroleAttribute as CFString
         ] as CFArray
 
-        selectedTextAttrs = [
+        selectionMetadata = [
             kAXRoleAttribute as CFString,
             kAXSubroleAttribute as CFString,
             kAXTitleAttribute as CFString,
             kAXDescriptionAttribute as CFString,
-            kAXSelectedTextAttribute as CFString
+            kAXHelpAttribute as CFString,
+            "AXPlaceholderValue" as CFString,
+            "AXProtectedContent" as CFString
         ] as CFArray
 
         focusedInputAttrs = [
@@ -473,7 +475,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var elementCache: [Int: AXUIElement] = [:]
     private var snapshotCache: [Int: AXNodeSnapshot] = [:]
-    private var webElementIDs: Set<Int> = []
     private var enhancedPIDs: Set<pid_t> = []
     private var menuBarCache: (pid: pid_t, expiresAt: CFAbsoluteTime, items: [CachedMenuItem])?
 
@@ -552,10 +553,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
     private static let scrollableContainerRoles: Set<String> = [
         "AXScrollArea", "AXTable", "AXOutline", "AXList"
-    ]
-
-    private static let sensitiveFieldHints: [String] = [
-        "password", "passcode", "pin", "cvv", "cvc", "otp", "secret", "api key", "private key", "token"
     ]
 
     private static let openAndSavePanelBundleID = "com.apple.appkit.xpc.openandsavepanelservice"
@@ -664,7 +661,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
             lock.lock()
             self.elementCache = [:]
             self.snapshotCache = [:]
-            self.webElementIDs = []
             lock.unlock()
             return DesktopContextSnapshot(
                 appName: appName,
@@ -769,7 +765,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
         var secureRects: [CGRect] = []
         var newCache: [Int: AXUIElement] = [:]
         var newSnaps: [Int: AXNodeSnapshot] = [:]
-        var newWebIDs: Set<Int> = []
         var nextId = 1
         var visited = 0
         var chromeNodesAdded = 0
@@ -1040,7 +1035,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
                    let titleEl = Self.asAXElement(attrs[base + 10]) {
                     AXUIElementSetMessagingTimeout(titleEl, 0.10)
                     let tVals = multiAttrs(titleEl, staticAttrs.hitTestAttrs, count: staticAttrs.hitTestCount)
-                    title = Self.firstNonEmptyStrings(tVals[4], tVals[1], tVals[2], tVals[3]) ?? ""
+                    let staticLabel = (tVals[0] as? String) == "AXStaticText" ? stringAttr(titleEl, kAXValueAttribute) : nil
+                    title = Self.firstNonEmptyStrings(staticLabel, tVals[1], tVals[2], tVals[3]) ?? ""
                 }
 
                 let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6])
@@ -1070,9 +1066,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
 
                 if isInteractive || isTextRole {
-                    let titleLower = title.lowercased()
-                    let isSensitiveInput = (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String))
-                        && Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) })
+                    let isSensitiveInput = isTextRole && TextFieldPolicy.sensitive(
+                        role: role, subrole: subrole,
+                        labels: [title] + attrs[(base + 1)...(base + 4)].compactMap { $0 as? String }
+                    )
 
                     if isSensitiveInput, let frame, frame.width >= 4, frame.height >= 4 {
                         secureRects.append(frame)
@@ -1082,7 +1079,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     let withinChromeCap = !isChromeLeaf || chromeNodesAdded < maxChromeNodes
 
                     if isInteractive && withinChromeCap && isVisibleNonZero, let frame {
-                        let wantsValue = !isSensitiveInput && (Self.valueBearingRoles.contains(role) || Self.valueBearingRoles.contains(subrole))
+                        let wantsValue = !isSensitiveInput && (!isTextRole || !IsSecureEventInputEnabled())
+                            && (Self.valueBearingRoles.contains(role) || Self.valueBearingRoles.contains(subrole))
                         let valStr: String? = wantsValue ? formattedValueAttr(el, role: role) : nil
                         let trimmedVal = valStr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let isEmptyRowOrCell = Self.rowOrCellRoles.contains(role) && title.isEmpty && trimmedVal.isEmpty
@@ -1113,7 +1111,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
                             newCache[id] = el
                             newSnaps[id] = snap
                             if nowInWebArea {
-                                newWebIDs.insert(id)
                                 foundWebContent = true
                             }
                             if isChromeLeaf { chromeNodesAdded += 1 }
@@ -1187,7 +1184,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
             var bestSecure = secureRects
             var bestCache = newCache
             var bestSnaps = newSnaps
-            var bestWebIDs = newWebIDs
 
             while !foundWebContent && CFAbsoluteTimeGetCurrent() < pollDeadline {
                 usleep(40_000)
@@ -1195,7 +1191,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 secureRects.removeAll(keepingCapacity: true)
                 newCache.removeAll(keepingCapacity: true)
                 newSnaps.removeAll(keepingCapacity: true)
-                newWebIDs.removeAll(keepingCapacity: true)
                 nextId = 1
                 visited = 0
                 chromeNodesAdded = 0
@@ -1207,20 +1202,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     bestSecure = secureRects
                     bestCache = newCache
                     bestSnaps = newSnaps
-                    bestWebIDs = newWebIDs
                 }
             }
             nodes = bestNodes
             secureRects = bestSecure
             newCache = bestCache
             newSnaps = bestSnaps
-            newWebIDs = bestWebIDs
         }
 
         lock.lock()
         self.elementCache = newCache
         self.snapshotCache = newSnaps
-        self.webElementIDs = newWebIDs
         lock.unlock()
 
         let elapsed = start.duration(to: clock.now)
@@ -1295,7 +1287,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
             if role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) {
                 let titleLower = (Self.firstNonEmptyStrings(attrs[2], attrs[3], attrs[4], attrs[5]) ?? "").lowercased()
-                if Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) }),
+                if TextFieldPolicy.sensitiveHints.contains(where: { titleLower.contains($0) }),
                    let frame = Self.extractFrame(posRaw: attrs[6], sizeRaw: attrs[7]),
                    frame.width >= 4, frame.height >= 4 {
                     rects.append(frame)
@@ -1369,7 +1361,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
         let bundleID = runningApp?.bundleIdentifier ?? ""
         let attrs = multiAttrs(resolvedEl, AXStaticAttrs.shared.hitTestAttrs, count: AXStaticAttrs.shared.hitTestCount)
         let role = attrs[0] as? String ?? ""
-        let title = Self.firstNonEmptyStrings(attrs[1], attrs[2], attrs[3], attrs[4]) ?? ""
+        let label = Self.firstNonEmptyStrings(attrs[1], attrs[2], attrs[3], nil)
+        let title = label ?? (role == "AXStaticText" ? stringAttr(resolvedEl, kAXValueAttribute) : nil) ?? ""
         let frame = frameAttr(resolvedEl)
         return (appName, bundleID, title, role, pid, frame)
     }
@@ -1471,18 +1464,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
         }
         AXUIElementSetMessagingTimeout(focusedEl, 0.18)
 
-        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.selectedTextAttrs, count: AXStaticAttrs.shared.selectedTextCount)
-        let role = attrs[0] as? String ?? ""
-        let subrole = attrs[1] as? String ?? ""
-        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
-            return nil
-        }
-        let titleLower = (Self.firstNonEmptyStrings(attrs[2], attrs[3], nil, nil) ?? "").lowercased()
-        if Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) }) {
-            return nil
-        }
-
-        guard let rawSelected = attrs[4] as? String, !rawSelected.isEmpty else {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(focusedEl, &owner) == .success, owner == front.processIdentifier,
+              owner != getpid() else { return nil }
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.selectionMetadata, count: AXStaticAttrs.shared.selectionMetadataCount)
+        guard let role = attrs[0] as? String, Self.extractBool(attrs[6]) != true,
+              !TextFieldPolicy.sensitive(role: role, subrole: attrs[1] as? String ?? "",
+                                         labels: attrs[2...5].compactMap { $0 as? String }),
+              !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+              let rawSelected = stringAttr(focusedEl, kAXSelectedTextAttribute) else {
             return nil
         }
         let trimmed = rawSelected.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1775,8 +1765,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return (false, nil, "AXPress #\(id) failed (\(err.rawValue))")
     }
 
-    /// Set text value directly on a cached text field (verifying `readBack == value`, or preferring
-    /// click-and-type with focus settle for web/Electron `contenteditable` and `AXWebArea` fields).
+    /// Compatibility wrapper: success means exact value readback on the original field.
     public func setValue(
         id: Int,
         value: String,
@@ -1784,65 +1773,26 @@ public final class AccessibilityEngine: @unchecked Sendable {
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = []
     ) -> (ok: Bool, point: CGPoint?, detail: String) {
-        lock.lock()
-        let el = elementCache[id]
-        let snap = snapshotCache[id]
-        let inWebArea = webElementIDs.contains(id)
-        lock.unlock()
+        let (result, point) = setTextValue(id: id, value: value, backgroundOnly: backgroundOnly,
+                                          privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
+        return (result.verified, point, result.detail)
+    }
 
-        guard let el else { return (false, nil, "AX element #\(id) not found") }
-        if let reason = blockedAppReason(for: el, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
-            return (false, nil, reason)
+    func setTextValue(
+        id: Int, value: String, backgroundOnly: Bool = false,
+        privacyShieldEnabled: Bool = true, excludedAppNames: Set<String> = [],
+        isCancelled: () -> Bool = { Task.isCancelled }
+    ) -> (result: TextEditResult, point: CGPoint?) {
+        let (element, snapshot) = lock.withLock { (elementCache[id], snapshotCache[id]) }
+        guard let element, let snapshot, !Self.isPointInsideActiveConfirmationCard(snapshot.center),
+              !TextFieldPolicy.sensitive(role: snapshot.role, subrole: "", labels: [snapshot.title]) else {
+            return (.refused("AX text field #\(id) unavailable or protected."), nil)
         }
-
-        let preferClickAndType = shouldPreferClickAndType(for: el, inWebArea: inWebArea)
-        if !preferClickAndType {
-            if !backgroundOnly {
-                AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            }
-            let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
-            if err == .success {
-                var readBackRef: CFTypeRef?
-                let readBack: String? = (AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &readBackRef) == .success)
-                    ? (readBackRef as? String)
-                    : nil
-                // Strictly require `readBack == value` (do NOT treat `readBack == nil` as success).
-                if let readBack, readBack == value {
-                    return (true, snap?.center, "AXSetValue #\(id)")
-                }
-            }
-        }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
-            if InputInjector.shared.isSecureInputActive() {
-                return (false, pt, "Paused: macOS Secure Input active")
-            }
-            if backgroundOnly {
-                InputInjector.shared.clickPreservingCursor(at: pt)
-            } else {
-                InputInjector.shared.click(at: pt)
-            }
-            // Allow ~50 ms for focus to settle before selecting all so `Cmd+A` hits the newly focused field.
-            usleep(50_000)
-            if !isSecureField(el, snap: snap) {
-                InputInjector.shared.pressHotkey(["cmd", "a"])
-                usleep(20_000)
-            }
-            InputInjector.shared.typeText(value)
-            return (true, pt, "Focused & typed into #\(id)")
-        }
-        if preferClickAndType {
-            // Last-resort direct AXSetValue when no bounding box was available for click-and-type.
-            let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
-            if err == .success {
-                var readBackRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &readBackRef) == .success,
-                   let readBack = readBackRef as? String,
-                   readBack == value {
-                    return (true, snap?.center, "AXSetValue #\(id)")
-                }
-            }
-        }
-        return (false, nil, "AXSetValue #\(id) failed")
+        let result = TextInteractionEngine.shared.setWholeValue(
+            value, on: element, backgroundOnly: backgroundOnly,
+            privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames, isCancelled: isCancelled
+        )
+        return (result, result.verified ? snapshot.center : nil)
     }
 
     /// Zero-LLM fast lookup: find best matching element by label on the active window.
@@ -1891,19 +1841,14 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return r.contains("textfield") || r.contains("textarea") || r.contains("searchfield") || r.contains("combobox")
         }
         if !q.isEmpty {
-            if let hit = textInputs.first(where: { $0.title.lowercased().contains(q) }) {
-                return hit
-            }
-            if let anyHit = findBestMatch(label: q, in: snap) {
-                return anyHit
-            }
+            return textInputs.first { $0.title.lowercased().contains(q) }
         }
         return textInputs.first
     }
 
     // MARK: - Low-level Batched AX helpers
 
-    private func multiAttrs(_ el: AXUIElement, _ cfNames: CFArray, count expectedCount: Int) -> [Any?] {
+    func multiAttrs(_ el: AXUIElement, _ cfNames: CFArray, count expectedCount: Int) -> [Any?] {
         var valuesRef: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(el, cfNames, [], &valuesRef) == .success,
               let valuesRef else {
@@ -1975,20 +1920,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return snap?.center
     }
 
-    private func isSecureField(_ el: AXUIElement, snap: AXNodeSnapshot?) -> Bool {
-        if IsSecureEventInputEnabled() { return true }
-        let role = stringAttr(el, kAXRoleAttribute) ?? ""
-        let subrole = stringAttr(el, kAXSubroleAttribute) ?? ""
-        if role == "AXSecureTextField" || subrole == "AXSecureTextField" { return true }
-        if let snapRole = snap?.role, snapRole.contains("SecureTextField") { return true }
-        let titleLower = (firstNonEmpty([
-            stringAttr(el, kAXTitleAttribute),
-            stringAttr(el, kAXDescriptionAttribute),
-            snap?.title
-        ]) ?? "").lowercased()
-        return Self.sensitiveFieldHints.contains(where: { titleLower.contains($0) })
-    }
-
     private func focusedSecureFieldRect(in appEl: AXUIElement) -> CGRect? {
         guard IsSecureEventInputEnabled() else { return nil }
         var focusedObj: CFTypeRef?
@@ -2003,7 +1934,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return frame
     }
 
-    private static func asAXElement(_ raw: Any?) -> AXUIElement? {
+    static func asAXElement(_ raw: Any?) -> AXUIElement? {
         guard let raw else { return nil }
         let obj = raw as AnyObject
         guard CFGetTypeID(obj) == AXUIElementGetTypeID() else { return nil }
@@ -2078,24 +2009,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return nil
     }
 
-    private func shouldPreferClickAndType(for el: AXUIElement, inWebArea: Bool) -> Bool {
-        if inWebArea { return true }
-        AXUIElementSetMessagingTimeout(el, 0.12)
-        let attrs = multiAttrs(el, AXStaticAttrs.shared.focusedInputAttrs, count: AXStaticAttrs.shared.focusedInputCount)
-        let role = attrs[0] as? String ?? ""
-        let subrole = attrs[1] as? String ?? ""
-        if role == "AXWebArea" || subrole == "AXContentEditable" || Self.asAXElement(attrs[2]) != nil {
-            return true
-        }
-        var pid: pid_t = 0
-        if AXUIElementGetPid(el, &pid) == .success, pid > 0,
-           let app = NSRunningApplication(processIdentifier: pid),
-           Self.looksLikeElectronApp(bundleID: app.bundleIdentifier ?? "", bundleURL: app.bundleURL) {
-            return true
-        }
-        return false
-    }
-
     private func childrenForWalk(_ el: AXUIElement, role: String, rawChildren: Any?, fetchedVisibleOnly: Bool) -> [AXUIElement] {
         if fetchedVisibleOnly {
             if let visible = rawChildren as? [AXUIElement], !visible.isEmpty {
@@ -2153,15 +2066,6 @@ public final class AccessibilityEngine: @unchecked Sendable {
             }
         }
         return false
-    }
-
-    private func firstNonEmpty(_ candidates: [String?]) -> String? {
-        for c in candidates {
-            if let s = c?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                return s
-            }
-        }
-        return nil
     }
 
     public enum WindowTileLayout: Sendable {

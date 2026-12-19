@@ -6,7 +6,7 @@ import os
 
 /// Native CGEvent mouse/keyboard injector + global hardware monitor:
 /// - Smooth cubic ease-out real-cursor gliding (~85 ms) so clicks look natural & pixel-exact with zero double-cursor lag
-/// - Clean Draft.js / React web-editor keyboard handling (explicit modifier release, newline Return, key aliases)
+/// - Guarded Unicode and paste dispatch; text never synthesizes Return
 /// - Double-Esc (within 350ms) / Option+Esc -> instant emergency abort
 /// - Option+Space -> Notch Command Bar toggle
 /// - Sudden physical human mouse movement during automation -> instant user preemption
@@ -25,6 +25,7 @@ public final class InputInjector: @unchecked Sendable {
     public var onUserClickObserved: (@Sendable (CGPoint) -> Void)?
 
     private struct TapState: Sendable {
+        var userInputRevision: UInt64 = 0
         var isAgentActing: Bool = false
         var actingGeneration: UInt64 = 0
         var lastSyntheticPoint: CGPoint? = nil
@@ -148,8 +149,7 @@ public final class InputInjector: @unchecked Sendable {
         "microsoft teams"
     ]
 
-    /// Returns `true` when inline newline typing inside `frontmostAppName` should emit `Shift+Return`
-    /// instead of raw `Return` so short multiline messages don't prematurely send in chat apps.
+    /// Legacy chat-app classifier. Text dispatch never sends Return or Shift+Return.
     public nonisolated static func shouldUseShiftReturnForNewline(frontmostAppName: String?) -> Bool {
         guard let raw = frontmostAppName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
@@ -184,6 +184,11 @@ public final class InputInjector: @unchecked Sendable {
     /// Current acting flag (thread-safe, testable).
     public var isCurrentlyActing: Bool {
         tapState.withLock { $0.isAgentActing }
+    }
+
+    /// Invalidate old targets even if focus comes back to the same field.
+    public var userInputRevision: UInt64 {
+        tapState.withLock { $0.userInputRevision }
     }
 
     /// Begin a token-gated acting burst; pair with `endAgentActing(token:)` so an older/cancelled task
@@ -275,6 +280,8 @@ public final class InputInjector: @unchecked Sendable {
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.flagsChanged.rawValue) |
             (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue) |
             (1 << CGEventType.mouseMoved.rawValue)
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -325,13 +332,17 @@ public final class InputInjector: @unchecked Sendable {
             let loc = event.location
             let dist = hypot(loc.x - synthPt.x, loc.y - synthPt.y)
             if Self.shouldTriggerHumanMouseOverride(sinceSynthetic: sinceSynth, distance: dist) {
-                tapState.withLock { $0.isAgentActing = false }
+                tapState.withLock {
+                    $0.userInputRevision &+= 1
+                    $0.isAgentActing = false
+                }
                 onHumanMouseOverride?()
             }
             return
         }
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            tapState.withLock { $0.userInputRevision &+= 1 }
             let tap = lifecycleLock.withLock { eventTap }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -342,6 +353,10 @@ public final class InputInjector: @unchecked Sendable {
         // Ignore our own synthetic CGEvents to prevent self-hijacking hotkeys.
         if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
             return
+        }
+
+        if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            tapState.withLock { $0.userInputRevision &+= 1 }
         }
 
         // C10: Observe physical user clicks non-blockingly for Interactive Guide Mode
@@ -820,102 +835,100 @@ public final class InputInjector: @unchecked Sendable {
         return saved
     }
 
-    /// Pasteboard-preserving Cmd+V fast path for long safe text (>120 chars); waits ~30 ms synchronously
-    /// for `Cmd+V` dispatch and restores the user's prior pasteboard asynchronously after 180 ms via a
-    /// lock-protected, `changeCount`-guarded, cancellable token (preserving the original snapshot across rapid back-to-back pastes).
-    private func pastePreservingClipboard(_ text: String) -> Bool {
+    private func pastePreservingClipboard(
+        _ text: String, to pid: pid_t, canContinue: () -> Bool
+    ) -> TextDispatchOutcome {
         let pb = NSPasteboard.general
         let initialChangeCount = pb.changeCount
         let isOwnPending = clipboardRestore.isOurPendingPaste(changeCount: initialChangeCount)
         if !isOwnPending && SystemToolsEngine.isPasteboardConcealed(pb.types ?? []) {
-            return false
+            return .notSent
         }
         let transientItem = NSPasteboardItem()
-        guard transientItem.setString(text, forType: .string) else { return false }
-        _ = transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        guard transientItem.setString(text, forType: .string),
+              transientItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType")),
+              let down = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
+              canContinue(), pb.changeCount == initialChangeCount else { return .notSent }
 
         let token = clipboardRestore.beginPaste(currentChangeCount: initialChangeCount) {
             Self.snapshotPasteboardSafely(pb)
         }
+        guard pb.changeCount == initialChangeCount else {
+            clipboardRestore.scheduleRestore(token: token, expectedChangeCount: initialChangeCount, delaySeconds: 0)
+            return .notSent
+        }
         pb.clearContents()
         guard pb.writeObjects([transientItem]) else {
             clipboardRestore.scheduleRestore(token: token, expectedChangeCount: pb.changeCount, delaySeconds: 0)
-            return false
+            return .notSent
         }
         let expectedChangeCount = pb.changeCount
-
-        usleep(12_000)
-        let ok = pressHotkey(["cmd", "v"])
-        usleep(30_000)
-        clipboardRestore.scheduleRestore(
-            token: token,
-            expectedChangeCount: expectedChangeCount,
-            delaySeconds: Double(Self.clipboardRestoreDelayUs) / 1_000_000.0
-        )
-        return ok
+        var posted = false
+        defer {
+            clipboardRestore.scheduleRestore(
+                token: token,
+                expectedChangeCount: expectedChangeCount,
+                delaySeconds: posted ? Double(Self.clipboardRestoreDelayUs) / 1_000_000.0 : 0
+            )
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        guard canContinue(), pb.changeCount == expectedChangeCount else { return .notSent }
+        postTextPair(down, up, to: pid)
+        posted = true
+        return .posted
     }
 
-    /// C6: Replace the currently selected text cleanly via pasteboard-preserving `Cmd+V` (or unicode typing fallback
-    /// if a concealed password manager pasteboard item is active). Refuses execution during Secure Input.
+    /// Target both halves at the captured process; never strand a key down on cancellation.
+    private func postTextPair(_ down: CGEvent, _ up: CGEvent, to pid: pid_t) {
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        down.postToPid(pid)
+        usleep(2_000)
+        up.postToPid(pid)
+    }
+
+    /// Only the interaction engine calls this after binding and checking the field.
+    func dispatchText(_ text: String, to pid: pid_t, canContinue: (_ sentUTF16Units: Int) -> Bool) -> TextDispatchOutcome {
+        guard pid > 0, !isSecureInputActive() else { return .notSent }
+        let route = TextDispatchRoute.choose(
+            text, inlineLimit: Self.inlineTypingMaxLength, pasteAllowed: !PrivacyRedactor.containsSecret(text)
+        )
+        switch route {
+        case .refused:
+            return .notSent
+        case .paste:
+            return pastePreservingClipboard(text, to: pid) { canContinue(0) }
+        case .unicode:
+            var sent = 0
+            for var chunk in Self.utf16SafeChunks(text) {
+                guard let down = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: 0, keyDown: false),
+                      canContinue(sent) else { return sent > 0 ? .partial : .notSent }
+                down.flags = []
+                up.flags = []
+                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                postTextPair(down, up, to: pid)
+                sent += chunk.count
+            }
+            return sent > 0 ? .posted : .notSent
+        }
+    }
+
+    /// Compatibility entry points: never turn an attempted post into verified success.
     @discardableResult
     public func pasteReplacingSelection(_ text: String) -> Bool {
-        guard !text.isEmpty, !isSecureInputActive(), !text.contains("\0") else { return false }
-        if !PrivacyRedactor.containsSecret(text), pastePreservingClipboard(text) {
-            return true
-        }
-        typeText(text)
-        return true
+        let engine = TextInteractionEngine.shared
+        guard let target = engine.capture() else { return false }
+        return engine.edit(text, in: target, mode: .replaceSelection).verified
     }
 
     public func typeText(_ text: String) {
-        guard !text.isEmpty else { return }
-
-        // Fast pasteboard-preserving Cmd+V path for long safe text (>120 chars) when Secure Input is inactive
-        if text.count > Self.inlineTypingMaxLength,
-           !isSecureInputActive(),
-           !text.contains("\0"),
-           !PrivacyRedactor.containsSecret(text),
-           pastePreservingClipboard(text) {
-            return
-        }
-
-        // Split on newlines and send real Return (or Shift+Return for short multiline strings in chat apps)
-        // so web editors (X/Draft.js, Slack, Notion) never drop line breaks or prematurely send messages.
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
-        let useShiftReturn = normalized.count <= Self.inlineTypingMaxLength
-            && lines.count > 1
-            && Self.shouldUseShiftReturnForNewline(
-                frontmostAppName: NSWorkspace.shared.frontmostApplication?.localizedName
-            )
-        let src = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
-
-        for (lineIdx, lineSub) in lines.enumerated() {
-            if !lineSub.isEmpty {
-                for chunk in Self.utf16SafeChunks(String(lineSub), maxUnits: 20) {
-                    var slice = chunk
-                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                        down.flags = []
-                        up.flags = []
-                        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                        tagAndPost(down)
-                        usleep(2_000)
-                        tagAndPost(up)
-                    }
-                    usleep(3_000)
-                }
-            }
-            if lineIdx < lines.count - 1 {
-                if useShiftReturn {
-                    _ = pressKey("return", modifiers: ["shift"])
-                } else {
-                    _ = pressKey("return")
-                }
-                usleep(20_000)
-            }
-        }
+        let engine = TextInteractionEngine.shared
+        guard let target = engine.capture() else { return }
+        _ = engine.edit(text, in: target)
     }
 
     /// Parses hotkey chord arrays / strings cleanly, preserving literal `"+"` keys in chords like `"cmd++"` or `"cmd+shift++"`.
@@ -988,6 +1001,8 @@ public final class InputInjector: @unchecked Sendable {
         }
 
         let src = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { return false }
         // Emit proper `.flagsChanged` events for modifier transitions so Chromium / Electron / native apps
         // track modifier state cleanly without stuck flags!
         var activeFlags: CGEventFlags = []
@@ -1002,14 +1017,11 @@ public final class InputInjector: @unchecked Sendable {
         if !modEntries.isEmpty { usleep(10_000) }
 
         let holdUs: useconds_t = (code == CGKeyCode(kVK_Delete) || code == CGKeyCode(kVK_ForwardDelete) || code == CGKeyCode(kVK_Return)) ? 26_000 : 25_000
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
-           let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
-            down.flags = flags
-            up.flags = flags
-            tagAndPost(down)
-            usleep(holdUs)
-            tagAndPost(up)
-        }
+        down.flags = flags
+        up.flags = flags
+        tagAndPost(down)
+        usleep(holdUs)
+        tagAndPost(up)
 
         if !modEntries.isEmpty {
             usleep(10_000)
