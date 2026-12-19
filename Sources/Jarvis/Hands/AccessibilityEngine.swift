@@ -647,7 +647,16 @@ public final class AccessibilityEngine: @unchecked Sendable {
             && lock.withLock { revision.matches(snapshot.generation) }
     }
 
-    fileprivate func matchesFocus(_ stamp: DesktopFocusStamp) -> Bool {
+    /// A follow-up must still belong to the foreground process, not an
+    /// out-of-process panel. Probe live metadata, never the field value.
+    func permitsStationaryRead(_ snapshot: DesktopContextSnapshot) -> Bool {
+        guard isTrusted(), isCurrent(snapshot), let stamp = snapshot.focusStamp,
+              snapshot.secureFieldRects.isEmpty, !snapshot.isVisuallyOpaque,
+              matchesFocus(stamp, verifyOwner: true) else { return false }
+        return isCurrent(snapshot) && !InputInjector.shared.isSecureInputActive()
+    }
+
+    fileprivate func matchesFocus(_ stamp: DesktopFocusStamp, verifyOwner: Bool = false) -> Bool {
         let input = InputInjector.shared
         guard input.userInputRevision == stamp.inputRevision,
               !input.isSecureInputActive(),
@@ -657,6 +666,20 @@ public final class AccessibilityEngine: @unchecked Sendable {
         let attrs = multiAttrs(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute] as CFArray, count: 2)
         guard let window = Self.asAXElement(attrs[0]), CFEqual(window, stamp.window),
               let focus = Self.asAXElement(attrs[1]), CFEqual(focus, stamp.focus) else { return false }
+        if verifyOwner {
+            let system = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(system, 0.08)
+            var owner: pid_t = 0
+            var focusedApp: CFTypeRef?
+            guard AXUIElementGetPid(focus, &owner) == .success, owner == stamp.pid,
+                  AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &focusedApp) == .success,
+                  let active = Self.asAXElement(focusedApp), CFEqual(active, app) else { return false }
+            AXUIElementSetMessagingTimeout(focus, 0.08)
+            let fields = multiAttrs(focus, AXStaticAttrs.shared.selectionMetadata, count: AXStaticAttrs.shared.selectionMetadataCount)
+            guard let role = fields[0] as? String, Self.extractBool(fields[6]) != true,
+                  !TextFieldPolicy.sensitive(role: role, subrole: fields[1] as? String ?? "",
+                                             labels: fields[2...5].compactMap { $0 as? String }) else { return false }
+        }
         AXUIElementSetMessagingTimeout(window, 0.08)
         let meta = multiAttrs(window, AXStaticAttrs.shared.windowMetaAttrs, count: AXStaticAttrs.shared.windowMetaCount)
         return (meta[0] as? String ?? "") == stamp.title

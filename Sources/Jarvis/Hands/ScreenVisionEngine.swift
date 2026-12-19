@@ -441,6 +441,22 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Atomic, read-only view of the existing ring for single-display AX reuse.
+    func desktopFrameEvidence(privacy: Bool, excluded: Set<String>, display: CGRect) -> DesktopFrameEvidence? {
+        lock.withLock {
+            guard liveStream != nil, !isStreamSuspended, !isRetargetingDisplay,
+                  awaitingPostActionSince == nil, livePrivacyEnabled == privacy, liveExcludedApps == excluded,
+                  let raw = latestRaw, raw.excludedAppsKey == liveExcludedKey,
+                  raw.logicalBounds == display, liveDisplayBounds == display,
+                  raw.rawFrameSeq == rawFrameSeq, latestRawHash != 0,
+                  (0...0.6).contains(CFAbsoluteTimeGetCurrent() - raw.capturedAt) else { return nil }
+            return DesktopFrameEvidence(
+                sequence: rawFrameSeq, idleSequence: idleEventSeq,
+                invalidatedAt: minValidFrameTime, idle: lastFrameConfirmedUnchanged
+            )
+        }
+    }
+
     /// Computes aspect-preserving integer output pixel dimensions so `SCStreamConfiguration.scalesToFit = true`
     /// never injects letterbox or pillarbox padding that would shift `CapturedFrame.toLogicalPoint`.
     public static func aspectPreservingPixelSize(

@@ -22,6 +22,14 @@ private struct PrewarmedPerception: Sendable {
     let imageBase64: String?
 }
 
+/// One command-local handoff. Never promote a hit into another candidate.
+private struct StationaryDesktop {
+    let desktop: DesktopContextSnapshot
+    let context: PredictionContext
+    let cursor: CGPoint
+    let evidence: DesktopEvidence
+}
+
 private struct WarmPerception: Sendable {
     let request: PredictionRequest
     let ax: PreparedRead<DesktopContextSnapshot>
@@ -873,6 +881,23 @@ public final class JarvisOrchestrator {
         request.matches(predictionContext(), ringHash: ScreenVisionEngine.shared.currentRingHash(), now: .now)
     }
 
+    private func validateStationaryDesktop(
+        _ prior: StationaryDesktop, taskID: UUID, awareness: DesktopAwareness
+    ) async -> Bool {
+        await prior.evidence.permitsReuse {
+            guard self.isTaskStillCurrent(taskID), self.steeringQueue.isEmpty,
+                  AppState.shared.pendingConfirmation == nil, self.pendingZoomRequest == nil,
+                  self.predictionContext() == prior.context,
+                  InputInjector.shared.currentMouseLocation() == prior.cursor,
+                  AccessibilityEngine.shared.isCurrent(prior.desktop) else { return nil }
+            return awareness.sample(taskID: taskID, context: prior.context)
+        } verifyFocus: {
+            await Task.detached(priority: .high) {
+                AccessibilityEngine.shared.permitsStationaryRead(prior.desktop)
+            }.value
+        }
+    }
+
     /// Recheck after suspension. A valid hit only probes AX identity; no second tree walk.
     private func validate(_ warm: PrewarmedPerception, for image: PredictionImage) async -> PredictionRequest.Reuse {
         await validate(warm.request, desktop: warm.desktop, hasFrame: warm.frame != nil, for: image)
@@ -1610,7 +1635,9 @@ public final class JarvisOrchestrator {
         var lastClickGlobalPoint: CGPoint?
         var lastClickROIUnchanged = false
         var lastSingleClickPoint: (op: String, pt: CGPoint)? = nil
-        var pendingEscalationReuse: (desktop: DesktopContextSnapshot, cdpInfo: String?, frame: CapturedFrame?)? = nil
+        let awareness = DesktopAwareness()
+        defer { awareness.stop() }
+        var stationary: StationaryDesktop?
         var lastTurnEligibleForUnchangedSkip = false
         var previousScreenHash: UInt64 = 0
         var previousFrameBounds: CGRect = .zero
@@ -1657,6 +1684,17 @@ public final class JarvisOrchestrator {
                 }
                 guard isTaskStillCurrent(taskID) else { return }
             }
+
+            // Consume once, even on misses. Validate before reading this turn's
+            // policy so a change during the focus probe also governs fallback.
+            var stationaryHit: DesktopContextSnapshot?
+            if let prior = stationary, pendingSteer.isEmpty, !forceScreenshot,
+               !needsRepetitionRecovery, !isObserveStallRecovery, !lastClickROIUnchanged,
+               await validateStationaryDesktop(prior, taskID: taskID, awareness: awareness) {
+                stationaryHit = prior.desktop
+            }
+            stationary = nil
+            guard isTaskStillCurrent(taskID) else { return }
 
             let enableCDP = state.enableBrowserCDP
             let cdpPort = state.cdpPort
@@ -1768,12 +1806,14 @@ public final class JarvisOrchestrator {
                 ))
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
-            } else if let reuse = pendingEscalationReuse {
-                pendingEscalationReuse = nil
-                desktop = reuse.desktop
-                cdpInfo = reuse.cdpInfo
-                frame = reuse.frame
-                lastFrame = reuse.frame
+            } else if let stationaryHit {
+                // AX-only follow-ups, including no-action deep escalations.
+                // Never use old AX masks for a new image or reuse CDP data.
+                InteractionTrace.current?.count(.reusedAX)
+                desktop = stationaryHit
+                cdpInfo = nil
+                frame = nil
+                lastFrame = nil
 
                 let effectiveEffort = Self.effectiveEffortForTurn(
                     configured: state.reasoningEffort,
@@ -1783,7 +1823,7 @@ public final class JarvisOrchestrator {
                 needsRepetitionRecovery = false
                 isObserveStallRecovery = false
 
-                let tier: ModelTier = .deep
+                let tier: ModelTier = forceDeep ? .deep : .fast
                 let modelID = route.modelID(for: tier)
                 let turnText = Self.composeTurnText(
                     command: nil,
@@ -1793,7 +1833,7 @@ public final class JarvisOrchestrator {
                     cdpSummary: cdpInfo,
                     frame: frame,
                     frameAttached: false,
-                    screenUnchangedNote: true,
+                    screenUnchangedNote: false,
                     cursorGlobal: cursorPt,
                     previousResults: lastStepResults,
                     liveSteering: pendingSteer,
@@ -2027,9 +2067,20 @@ public final class JarvisOrchestrator {
                     : nil
                 let safeClip: String? = wantsClipboard ? SystemToolsEngine.shared.getClipboardIfSafe() : nil
 
-                async let desktopTask: DesktopContextSnapshot = {
-                    if let capturedWarmDesktop { return capturedWarmDesktop }
-                    return await Self.captureAXOffMain(maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled)
+                let observationContext = !preVision && !appIsVisual && !enableCDP && !isMultiMonitor
+                    && !skipDuplicateImage && capturedWarmDesktop == nil ? predictionContext() : nil
+                async let desktopTask: (DesktopContextSnapshot, DesktopEvidence?) = {
+                    if let capturedWarmDesktop { return (capturedWarmDesktop, nil) }
+                    var evidence: DesktopEvidence?
+                    if let context = observationContext, context.pid == frontPID, context.cdpPort == nil,
+                       context.appName == frontName,
+                       context.privacyEnabled == privacyEnabled, context.excludedApps == excludedApps {
+                        evidence = await awareness.begin(taskID: taskID, context: context)
+                    }
+                    let fresh = await Self.captureAXOffMain(
+                        maxElements: axCap, excludedAppNames: excludedApps, privacyShieldEnabled: privacyEnabled
+                    )
+                    return (fresh, evidence)
                 }()
                 async let cdpTask: String? = {
                     if capturedHasWarmAXAndCDP { return capturedWarmCDP }
@@ -2104,7 +2155,8 @@ public final class JarvisOrchestrator {
                     guard isTaskStillCurrent(taskID) else { return }
                 }
 
-                desktop = await desktopTask
+                let (observed, evidence) = await desktopTask
+                desktop = observed
                 cdpInfo = await cdpTask
                 let selectedText = await selectionTask
                 let finderPaths = await finderPathsTask
@@ -2162,6 +2214,14 @@ public final class JarvisOrchestrator {
                 }
                 frame = captured
                 state.lastRedactionCount = frame?.redactedCount ?? 0
+                if let evidence, let context = observationContext, frame == nil, cdpInfo == nil,
+                   desktop.pid == context.pid, desktop.bundleID == context.bundleID,
+                   desktop.appName == context.appName, desktop.focusStamp?.inputRevision == evidence.input,
+                   desktop.elements.count <= 64, !desktop.isVisuallyOpaque, desktop.secureFieldRects.isEmpty,
+                   context == predictionContext(), AccessibilityEngine.shared.isCurrent(desktop),
+                   let completed = evidence.completingCapture(at: awareness.sample(taskID: taskID, context: context)) {
+                    stationary = StationaryDesktop(desktop: desktop, context: context, cursor: cursorPt, evidence: completed)
+                }
 
                 let prevWebTainted = sessionWebTainted
                 if Self.untrustedContentApps.contains(desktop.appName.lowercased()) || cdpInfo != nil {
@@ -2502,6 +2562,7 @@ public final class JarvisOrchestrator {
                 streamHitSecureInput = streamRunner.hitSecureInput
                 streamROIUnchanged = streamRunner.roiUnchanged
                 streamLastClickPt = streamRunner.lastClickPoint
+                if !streamRunner.readOnlyForObservation { stationary = nil }
             }
 
             guard isTaskStillCurrent(taskID) else { return }
@@ -2520,6 +2581,10 @@ public final class JarvisOrchestrator {
             }
 
             let plan = llmResult.plan
+            if plan.need_screenshot || !(plan.annotate?.isEmpty ?? true) || streamAnyFailed || streamHitSecureInput
+                || !plan.actions.allSatisfy({ DesktopEvidence.isReadOnly($0.op) }) {
+                stationary = nil
+            }
 
             // 1. User was talking to someone else or speaking hypothetically ABOUT Jarvis -> ignore cleanly & drop from memory!
             if plan.ignore {
@@ -2600,7 +2665,7 @@ public final class JarvisOrchestrator {
                 if modelChanges || effortChanges {
                     if didStreamSay { state.dismissReply() }
                     forceDeep = true
-                    pendingEscalationReuse = (desktop, cdpInfo, lastFrame)
+                    lastTurnEligibleForUnchangedSkip = false
                     lastStepResults = ["Escalated to deeper reasoning model."]
                     continue
                 } else {
@@ -2689,6 +2754,7 @@ public final class JarvisOrchestrator {
             }
             lastStepResults = combinedResults
             if anyActionFailed {
+                stationary = nil
                 lastStepResults.append("Stopped at the first failed prerequisite. Unexecuted steps were discarded. Replan from the new observation.")
                 forceScreenshot = true
                 if turn == maxTurns {
@@ -4221,6 +4287,7 @@ public final class JarvisOrchestrator {
         private var haltedForPostStream = false
 
         private(set) var executedCount = 0
+        private(set) var readOnlyForObservation = true
         private(set) var results: [String] = []
         private(set) var didNavOrSearch = false
         private(set) var didHover = false
@@ -4288,6 +4355,8 @@ public final class JarvisOrchestrator {
             var didClearInlineDrawings = false
 
             for await action in stream {
+                // A streamed prefix can differ from the provider's final plan.
+                if !DesktopEvidence.isReadOnly(action.op) { readOnlyForObservation = false }
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
