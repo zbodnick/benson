@@ -3301,14 +3301,43 @@ public final class JarvisOrchestrator {
             }
         }
 
-        // Instant $0 voice control for reasoning / effort level (e.g. "change reasoning to extra high", "lowest effort")
-        if let newLevel = Self.parseEffortVoiceCommand(low, current: AppState.shared.reasoningEffort) {
-            AppState.shared.reasoningEffort = newLevel
-            return ("Effort: \(newLevel.displayName)", nil)
+        // Literal text takes priority over loose matches such as "high effort".
+        if shortcut == nil, strippedRaw.lowercased().hasPrefix("type ") {
+            let source = raw.lowercased().hasPrefix("type ") ? raw : strippedRaw
+            guard !fromOpenSession, !untrustedOrigin, let taskID,
+                  let text = Self.localTypePayload(source) else { return (nil, nil) }
+            let state = AppState.shared
+            let privacy = state.enablePrivacyShield
+            let excluded = privacy ? state.excludedAppNameSet() : []
+            let front = NSWorkspace.shared.frontmostApplication
+            let step = ActionStep(op: "type_text", text: text)
+            if let risk = SafetyGate.evaluateRisk(
+                for: step, frontmostApp: front?.localizedName ?? "", frontmostBundleID: front?.bundleIdentifier ?? "",
+                excludedAppNames: excluded, webTainted: sessionWebTainted,
+                allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacy
+            ) {
+                guard risk.hardBlocked else { return (nil, nil) }
+                stopForUnconfirmedAction(taskID: taskID, detail: risk.summary)
+                return ("", nil)
+            }
+            let token = InputInjector.shared.beginAgentActing()
+            defer { InputInjector.shared.endAgentActing(token: token) }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            let journal = ActionJournal.shared
+            journal.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
+            let result = await executeSingle(
+                step, frame: nil, excludedApps: excluded, taskID: taskID,
+                expectedPID: front?.processIdentifier ?? 0, gestureRevision: InputInjector.shared.gestureRevision
+            )
+            guard isTaskStillCurrent(taskID) else { return ("", nil) }
+            if result.failed {
+                stopForUnconfirmedAction(taskID: taskID, detail: result.detail)
+            } else if let summary = journal.finishTask() {
+                state.showUndoChip(summary: summary, durationSeconds: 4)
+            }
+            return ("", nil)
         }
 
-        // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
-        let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
         if expansionDepth == 0, let replacement = TextStep.dictationRevision(strippedRaw) {
             let journal = ActionJournal.shared
             guard !fromOpenSession, !untrustedOrigin, !replacement.isEmpty,
@@ -3336,6 +3365,15 @@ public final class JarvisOrchestrator {
             if result.dispatched { journal.clear() }
             return (result.verified ? "" : result.detail, nil)
         }
+
+        // Instant $0 voice control for reasoning / effort level (e.g. "change reasoning to extra high", "lowest effort")
+        if let newLevel = Self.parseEffortVoiceCommand(low, current: AppState.shared.reasoningEffort) {
+            AppState.shared.reasoningEffort = newLevel
+            return ("Effort: \(newLevel.displayName)", nil)
+        }
+
+        // Tier-0 Voice Screen Recording with optional 1–60s countdown ($0, 0 tokens)
+        let effectiveRaw = cleanedRaw.isEmpty ? raw : cleanedRaw
         if !untrustedOrigin, let recCmd = ScreenRecorderEngine.parseCommand(effectiveRaw) {
             switch recCmd {
             case .start(let countdown):
@@ -3601,6 +3639,27 @@ public final class JarvisOrchestrator {
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "shift", "n"]) }
             return ("", nil)
         case "press enter", "hit enter", "enter", "return":
+            // A saved shortcut can cross between model and local steps. Its
+            // Return must honor the pending receipt (or a previous submission).
+            if let taskID, effects.edit != nil || effects.submitted {
+                let action = ActionStep(op: "key", key: "return")
+                if let risk = SafetyGate.evaluateRisk(
+                    for: action, frontmostApp: frontAppNow?.localizedName ?? "",
+                    frontmostBundleID: frontAppNow?.bundleIdentifier ?? "", excludedAppNames: excludedApps,
+                    webTainted: sessionWebTainted, allowedWebHosts: allowedWebHosts, privacyShieldEnabled: privacyOn
+                ) {
+                    stopForUnconfirmedAction(taskID: taskID, detail: risk.summary)
+                    return ("", nil)
+                }
+                let result = await executeSingle(
+                    action, frame: nil, excludedApps: excludedApps, taskID: taskID,
+                    expectedPID: frontAppNow?.processIdentifier ?? 0, gestureRevision: InputInjector.shared.gestureRevision
+                )
+                if result.failed || result.userCancelled {
+                    stopForUnconfirmedAction(taskID: taskID, detail: result.detail)
+                }
+                return ("", nil)
+            }
             await runTier0KeyAction { InputInjector.shared.pressKey("return") }
             return ("", nil)
         case "press escape", "escape":
@@ -3783,55 +3842,6 @@ public final class JarvisOrchestrator {
         let frontName = frontApp?.localizedName ?? ""
         let frontBundle = frontApp?.bundleIdentifier ?? ""
         let frontPID = frontApp?.processIdentifier ?? 0
-
-        let typeSource = strippedRaw.lowercased().hasPrefix("type ")
-            ? strippedRaw
-            : raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typeSource.lowercased().hasPrefix("type ") && typeSource.count > 5 {
-            guard !Self.looksLikeMultiStepGoal(typeSource),
-                  !typeSource.lowercased().hasPrefix("type in "),
-                  !typeSource.lowercased().hasPrefix("type into ") else { return (nil, nil) }
-            if InputInjector.shared.isSecureInputActive() {
-                return ("Password field active — type it manually.", nil)
-            }
-            let txt = String(typeSource.dropFirst(5))
-            let step = ActionStep(
-                op: "type_text", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
-                dx: nil, dy: nil, text: txt, key: nil, keys: nil, target: nil,
-                url: nil, query: nil, script: nil, command: nil, ms: nil, label: nil
-            )
-            if SafetyGate.evaluateRisk(
-                for: step,
-                frontmostApp: frontName,
-                frontmostBundleID: frontBundle,
-                excludedAppNames: excludedApps,
-                webTainted: sessionWebTainted,
-                allowedWebHosts: allowedWebHosts,
-                privacyShieldEnabled: privacyOn
-            ) == nil {
-                let token = InputInjector.shared.beginAgentActing()
-                defer { InputInjector.shared.endAgentActing(token: token) }
-                ScreenVisionEngine.shared.invalidateBufferedFrame()
-                InteractionTrace.current?.count(.attempted)
-                let edit = await TextStep.perform {
-                    TextStep.edit(txt, mode: .insert, pid: frontPID, privacy: privacyOn, excluded: excludedApps)
-                }
-                guard !Task.isCancelled else { return ("", nil) }
-                guard let receipt = edit?.receipt, edit?.verified == true else {
-                    let detail = edit?.detail ?? TextStep.unavailable
-                    if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: detail) }
-                    return (detail, nil)
-                }
-                InteractionTrace.current?.count(.verifiedEdit)
-                ActionJournal.shared.beginTask(command: "Type", priorFrontmostBundleID: nil, priorFrontmostName: nil)
-                ActionJournal.shared.recordEdit(receipt, charCount: txt.count, replacement: false)
-                if let summary = ActionJournal.shared.finishTask() {
-                    state.showUndoChip(summary: summary, durationSeconds: 4)
-                }
-                return ("", nil)
-            }
-            return (nil, nil)
-        }
 
         // Tier-0 instant $0 site & app launch across all natural phrasings
         // ("open / open up / go to / go onto / pull up / bring up / switch to / launch / start / visit / head to / take me to ...") -> ~25 ms!
@@ -7366,6 +7376,16 @@ public final class JarvisOrchestrator {
             return current.stepped(by: -1)
         }
         return nil
+    }
+
+    nonisolated static func localTypePayload(_ command: String) -> String? {
+        guard command.lowercased().hasPrefix("type ") else { return nil }
+        let payload = String(command.dropFirst(5))
+        // The leading verb itself is a chaining cue. Inspect only the body.
+        let words = payload.split(whereSeparator: \.isWhitespace)
+        guard !payload.contains(";"), let first = words.first?.lowercased(),
+              first != "in", first != "into", !looksLikeMultiStepGoal(words.joined(separator: " ")) else { return nil }
+        return payload
     }
 
     private nonisolated static func looksLikeMultiStepGoal(_ text: String) -> Bool {

@@ -2,6 +2,15 @@ import XCTest
 @testable import JarvisCore
 
 final class ExpectedEffectsTests: XCTestCase {
+    func testLocalTypeChecksOnlyPayloadForChaining() {
+        XCTAssertEqual(JarvisOrchestrator.localTypePayload("type hello"), "hello")
+        XCTAssertEqual(JarvisOrchestrator.localTypePayload("Type High  effort!"), "High  effort!")
+        for command in ["type ", "type into the chat hi", "type in a box", "type hello then press enter",
+                        "type hello and click Send", "type hi; open Mail", "dictate hello"] {
+            XCTAssertNil(JarvisOrchestrator.localTypePayload(command), command)
+        }
+    }
+
     func testReturnPermissionIsNotInferredFromPayloadAndIsConsumedOnce() {
         typealias Chain = ExpectedEffects<Int>
         XCTAssertTrue(Chain.isReturn(["cmd+Enter"]))
