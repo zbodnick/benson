@@ -321,25 +321,25 @@ public struct DesktopContextSnapshot: Sendable {
 private final class AXStaticAttrs: @unchecked Sendable {
     static let shared = AXStaticAttrs()
 
-    // `[role] + base11 + [children]` (13) — when role was not yet cached.
+    // `[role] + base + [children]` — when role was not yet cached.
     let walkAttrsFull: CFArray
-    let walkFullCount: Int = 13
+    let walkFullCount: Int = 14
 
-    // `base11 + [children]` (12) — when role was cached and is a non-scrollable container.
+    // `base + [children]` — when role was cached and is a non-scrollable container.
     let walkAttrsKnown: CFArray
-    let walkKnownCount: Int = 12
+    let walkKnownCount: Int = 13
 
-    // `base11 + [visibleChildren]` (12) — when role was cached and is a scrollable container (avoids `kAXChildrenAttribute`).
+    // `base + [visibleChildren]` — when role was cached and is a scrollable container (avoids `kAXChildrenAttribute`).
     let walkAttrsKnownVisible: CFArray
-    let walkKnownVisibleCount: Int = 12
+    let walkKnownVisibleCount: Int = 13
 
-    // `base11` (11) — when role was cached and is a non-recursive leaf.
+    // `base` — when role was cached and is a non-recursive leaf.
     let walkAttrsKnownLeaf: CFArray
-    let walkKnownLeafCount: Int = 11
+    let walkKnownLeafCount: Int = 12
 
-    // Compact walk attributes for `captureSecureFieldRects` (role, subrole, title, desc, help, placeholder, pos, size, children).
+    // Compact walk attributes for `captureSecureFieldRects`.
     let secureWalkAttrs: CFArray
-    let secureWalkCount: Int = 9
+    let secureWalkCount: Int = 10
 
     let windowMetaAttrs: CFArray
     let windowMetaCount: Int = 3
@@ -360,7 +360,7 @@ private final class AXStaticAttrs: @unchecked Sendable {
     let frameCount: Int = 2
 
     private init() {
-        let base11: [CFString] = [
+        let base: [CFString] = [
             kAXSubroleAttribute as CFString,     // +0
             kAXTitleAttribute as CFString,       // +1
             kAXDescriptionAttribute as CFString, // +2
@@ -371,12 +371,13 @@ private final class AXStaticAttrs: @unchecked Sendable {
             kAXEnabledAttribute as CFString,     // +7
             kAXSelectedAttribute as CFString,    // +8
             kAXExpandedAttribute as CFString,    // +9
-            kAXTitleUIElementAttribute as CFString // +10
+            kAXTitleUIElementAttribute as CFString, // +10
+            "AXProtectedContent" as CFString     // +11
         ]
-        walkAttrsFull = ([kAXRoleAttribute as CFString] + base11 + [kAXChildrenAttribute as CFString]) as CFArray
-        walkAttrsKnown = (base11 + [kAXChildrenAttribute as CFString]) as CFArray
-        walkAttrsKnownVisible = (base11 + [kAXVisibleChildrenAttribute as CFString]) as CFArray
-        walkAttrsKnownLeaf = base11 as CFArray
+        walkAttrsFull = ([kAXRoleAttribute as CFString] + base + [kAXChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnown = (base + [kAXChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnownVisible = (base + [kAXVisibleChildrenAttribute as CFString]) as CFArray
+        walkAttrsKnownLeaf = base as CFArray
 
         secureWalkAttrs = [
             kAXRoleAttribute as CFString,
@@ -387,7 +388,8 @@ private final class AXStaticAttrs: @unchecked Sendable {
             "AXPlaceholderValue" as CFString,
             kAXPositionAttribute as CFString,
             kAXSizeAttribute as CFString,
-            kAXChildrenAttribute as CFString
+            kAXChildrenAttribute as CFString,
+            "AXProtectedContent" as CFString
         ] as CFArray
 
         windowMetaAttrs = [
@@ -1068,12 +1070,12 @@ public final class AccessibilityEngine: @unchecked Sendable {
                         skippedChildrenFetch = true
                     } else if Self.scrollableContainerRoles.contains(cachedRole) {
                         attrs = multiAttrs(el, staticAttrs.walkAttrsKnownVisible, count: staticAttrs.walkKnownVisibleCount)
-                        childrenRaw = attrs[11]
+                        childrenRaw = attrs[12]
                         fetchedVisibleOnly = true
                         skippedChildrenFetch = false
                     } else {
                         attrs = multiAttrs(el, staticAttrs.walkAttrsKnown, count: staticAttrs.walkKnownCount)
-                        childrenRaw = attrs[11]
+                        childrenRaw = attrs[12]
                         fetchedVisibleOnly = false
                         skippedChildrenFetch = false
                     }
@@ -1081,7 +1083,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     attrs = multiAttrs(el, staticAttrs.walkAttrsFull, count: staticAttrs.walkFullCount)
                     role = attrs[0] as? String ?? ""
                     base = 1
-                    childrenRaw = attrs[12]
+                    childrenRaw = attrs[13]
                     fetchedVisibleOnly = false
                     skippedChildrenFetch = false
                 }
@@ -1090,7 +1092,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 let effectiveRole = subrole.isEmpty ? role : "\(role)/\(subrole)"
 
                 // Detect macOS password / secure text fields so Privacy Shield masks them before screenshot upload!
-                if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
+                if subrole == "AXSecureTextField" || role == "AXSecureTextField" || Self.extractBool(attrs[base + 11]) == true {
                     if let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6]),
                        frame.width >= 4, frame.height >= 4 {
                         secureRects.append(frame)
@@ -1361,16 +1363,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
             let role = attrs[0] as? String ?? ""
             let subrole = attrs[1] as? String ?? ""
 
-            if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
+            if subrole == "AXSecureTextField" || role == "AXSecureTextField" || Self.extractBool(attrs[9]) == true {
                 if let frame = Self.extractFrame(posRaw: attrs[6], sizeRaw: attrs[7]), frame.width >= 4, frame.height >= 4 {
                     rects.append(frame)
                 }
                 return
             }
 
-            if role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) {
-                let titleLower = (Self.firstNonEmptyStrings(attrs[2], attrs[3], attrs[4], attrs[5]) ?? "").lowercased()
-                if TextFieldPolicy.sensitiveHints.contains(where: { titleLower.contains($0) }),
+            if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+                if TextFieldPolicy.sensitive(role: role, subrole: subrole, labels: attrs[2...5].compactMap { $0 as? String }),
                    let frame = Self.extractFrame(posRaw: attrs[6], sizeRaw: attrs[7]),
                    frame.width >= 4, frame.height >= 4 {
                     rects.append(frame)
