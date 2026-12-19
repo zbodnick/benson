@@ -796,20 +796,45 @@ public final class InputInjector: @unchecked Sendable {
         up.postToPid(pid)
     }
 
+    /// Pure payload work only. Preparation never reads the pasteboard, allocates
+    /// keyboard events, picks a target or authorizes a write.
+    struct TextPlan: Sendable {
+        fileprivate let text: String
+        fileprivate let route: TextDispatchRoute
+        fileprivate let chunks: [[UInt16]]
+
+        init(_ text: String) {
+            self.text = text
+            route = TextDispatchRoute.choose(
+                text, inlineLimit: InputInjector.inlineTypingMaxLength,
+                pasteAllowed: !PrivacyRedactor.containsSecret(text)
+            )
+            chunks = route == .unicode ? InputInjector.utf16SafeChunks(text) : []
+        }
+
+        func matches(_ payload: String) -> Bool { text.utf8.elementsEqual(payload.utf8) }
+    }
+
     /// Only the interaction engine calls this after binding and checking the field.
-    func dispatchText(_ text: String, to pid: pid_t, canContinue: (_ sentUTF16Units: Int) -> Bool) -> TextDispatchOutcome {
+    func dispatchText(
+        _ text: String, to pid: pid_t, prepared: TextPlan? = nil, canContinue: (_ sentUTF16Units: Int) -> Bool
+    ) -> TextDispatchOutcome {
         guard pid > 0, !isSecureInputActive() else { return .notSent }
-        let route = TextDispatchRoute.choose(
-            text, inlineLimit: Self.inlineTypingMaxLength, pasteAllowed: !PrivacyRedactor.containsSecret(text)
-        )
-        switch route {
+        let plan: TextPlan
+        if let prepared, prepared.matches(text) {
+            plan = prepared
+            InteractionTrace.current?.count(.lookaheadUsed)
+        } else {
+            plan = TextPlan(text)
+        }
+        switch plan.route {
         case .refused:
             return .notSent
         case .paste:
             return pastePreservingClipboard(text, to: pid) { canContinue(0) }
         case .unicode:
             var sent = 0
-            for var chunk in Self.utf16SafeChunks(text) {
+            for var chunk in plan.chunks {
                 guard let down = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: 0, keyDown: true),
                       let up = CGEvent(keyboardEventSource: cachedEventSource, virtualKey: 0, keyDown: false),
                       canContinue(sent) else { return sent > 0 ? .partial : .notSent }

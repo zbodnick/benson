@@ -102,6 +102,7 @@ final class TextInteractionEngine: Sendable {
 
     func edit(
         _ text: String, in target: TextTargetBinding, mode: TextEditMode = .insert,
+        prepared: InputInjector.TextPlan? = nil,
         isCancelled: () -> Bool = { Task.isCancelled }
     ) -> TextEditResult {
         guard editing.try() else { return .refused("Another text edit is in progress.") }
@@ -113,7 +114,7 @@ final class TextInteractionEngine: Sendable {
         // clipboard snapshot, so require the same state on its second preflight.
         var prior: TextReadback?
         var expected: String?
-        let outcome = input.dispatchText(text, to: target.pid) { sentUnits in
+        let outcome = input.dispatchText(text, to: target.pid, prepared: prepared) { sentUnits in
             guard !isCancelled(), self.isCurrent(target),
                   let live = self.readback(target, includeValue: sentUnits == 0) else { return false }
             if sentUnits == 0 {

@@ -24,7 +24,7 @@ enum TextStep {
 
     static func edit(
         _ text: String, mode: TextEditMode, pid: pid_t, point: CGPoint? = nil,
-        privacy: Bool, excluded: Set<String>
+        privacy: Bool, excluded: Set<String>, prepared: InputInjector.TextPlan? = nil
     ) -> TextEditResult? {
         let engine = TextInteractionEngine.shared
         let revision = InputInjector.shared.userInputRevision
@@ -38,7 +38,7 @@ enum TextStep {
                 privacyShieldEnabled: privacy, excludedAppNames: excluded,
                 expectedPID: pid, expectedPoint: point
             ), InputInjector.shared.userInputRevision == revision {
-                return engine.edit(text, in: target, mode: mode)
+                return engine.edit(text, in: target, mode: mode, prepared: prepared)
             }
             guard point != nil, ContinuousClock.now < deadline else { return nil }
             usleep(12_000)

@@ -4324,10 +4324,11 @@ public final class JarvisOrchestrator {
         private let taskID: UUID
         private let frame: CapturedFrame?
         private let desktop: DesktopContextSnapshot
-        private let continuation: AsyncStream<ActionStep>.Continuation
-        // The provider can already have queued the next action while a click
-        // is in flight. Look ahead without waiting for another network token.
-        private let bindingHints = OSAllocatedUnfairLock(initialState: [Bool]())
+        private typealias Queued = (ActionStep, NextStepSignal?)
+        private let continuation: AsyncStream<Queued>.Continuation
+        private let producer = OSAllocatedUnfairLock(initialState: (index: 0, prior: Optional<NextStepSignal>.none))
+        private let lookahead = ActionLookahead<InputInjector.TextPlan>()
+        private let trace = InteractionTrace.current
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
 
@@ -4354,7 +4355,7 @@ public final class JarvisOrchestrator {
             self.taskID = taskID
             self.frame = frame
             self.desktop = desktop
-            let (stream, cont) = AsyncStream<ActionStep>.makeStream()
+            let (stream, cont) = AsyncStream<Queued>.makeStream()
             self.continuation = cont
             self.drainTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -4363,15 +4364,20 @@ public final class JarvisOrchestrator {
         }
 
         nonisolated func yield(_ step: ActionStep) {
-            bindingHints.withLock { hints in
-                hints.append(ExpectedEffects<TextEditReceipt>.needsBinding(step.op))
-                continuation.yield(step)
+            producer.withLock { queue in
+                let binds = ExpectedEffects<TextEditReceipt>.needsBinding(step.op)
+                if queue.index > 0, binds, let text = step.text,
+                   text.utf16.count <= TextReadback.limit,
+                   lookahead.start(index: queue.index, prepare: { InputInjector.TextPlan(text) }) != nil {
+                    trace?.count(.lookaheadStarted)
+                }
+                queue.prior?.resolve(bindsFocus: binds)
+                let click = step.op == "click" || step.op == "double_click" || step.op == "ocr_click"
+                let next = click ? NextStepSignal() : nil
+                queue.prior = next
+                queue.index += 1
+                continuation.yield((step, next))
             }
-        }
-
-        private var nextStepBindsFocus: Bool {
-            let index = executedCount + 1
-            return bindingHints.withLock { $0.indices.contains(index) && $0[index] }
         }
 
         func finish() async {
@@ -4384,6 +4390,7 @@ public final class JarvisOrchestrator {
 
         func cancel() {
             haltedForPostStream = true
+            lookahead.close()
             continuation.finish()
             drainTask?.cancel()
         }
@@ -4399,7 +4406,8 @@ public final class JarvisOrchestrator {
             }
         }
 
-        private func drainLoop(stream: AsyncStream<ActionStep>) async {
+        private func drainLoop(stream: AsyncStream<Queued>) async {
+            defer { lookahead.close() }
             let state = AppState.shared
             let privacyOn = state.enablePrivacyShield
             let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
@@ -4408,7 +4416,7 @@ public final class JarvisOrchestrator {
             var boostedHighFPS = false
             var didClearInlineDrawings = false
 
-            for await action in stream {
+            for await (action, next) in stream {
                 // A streamed prefix can differ from the provider's final plan.
                 if !DesktopEvidence.isReadOnly(action.op) { readOnlyForObservation = false }
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
@@ -4455,7 +4463,7 @@ public final class JarvisOrchestrator {
                 let isHardwareInput = Self.isHardwareInputOp(action.op)
                 let wasWebTainted = orchestrator.sessionWebTainted
                 let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
-                    && !nextStepBindsFocus
+                    && next?.bindsFocus != true
                 let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
                 let exec: SingleExecResult
@@ -4552,14 +4560,15 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         return
                     case .executed(let rawExec, let preROIHash, let prePID):
-                        if (action.op == "click" || action.op == "double_click"), !nextStepBindsFocus,
+                        if (action.op == "click" || action.op == "double_click"), next?.bindsFocus != true,
                            !rawExec.failed,
                            let clickedPt = rawExec.clickedPoint,
                            let preROIHash, preROIHash != 0 {
                             let unchanged = await orchestrator.verifyPostClickROIChange(
                                 at: clickedPt,
                                 preROIHash: preROIHash,
-                                preFrontPID: prePID
+                                preFrontPID: prePID,
+                                next: next
                             )
                             exec = SingleExecResult(
                                 rawExec.detail,
@@ -4628,6 +4637,7 @@ public final class JarvisOrchestrator {
                         expectedPID: stepPreFrontPID,
                         gestureRevision: gestureRevision,
                         expectedTextPoint: orchestrator.effects.focusPoint,
+                        preparedText: lookahead.take(index: executedCount),
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
                         shouldVerifyROI: shouldVerifyROI,
@@ -4799,6 +4809,8 @@ public final class JarvisOrchestrator {
             }
         }
 
+        let lookahead = ActionLookahead<InputInjector.TextPlan>()
+        defer { lookahead.close() }
         batch: for (idx, action) in actions.enumerated() {
             if !isTaskStillCurrent(taskID) { break }
             if !steeringQueue.isEmpty {
@@ -4818,6 +4830,11 @@ public final class JarvisOrchestrator {
             let stepPreFrontPID = frontApp?.processIdentifier ?? 0
 
             let nextIsTypeText = idx + 1 < actions.count && ExpectedEffects<TextEditReceipt>.needsBinding(actions[idx + 1].op)
+            let preparedText = lookahead.take(index: idx)
+            if nextIsTypeText, let text = actions[idx + 1].text, text.utf16.count <= TextReadback.limit,
+               lookahead.start(index: idx + 1, prepare: { InputInjector.TextPlan(text) }) != nil {
+                InteractionTrace.current?.count(.lookaheadStarted)
+            }
             let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
             let shouldVerifyROI = isClickForFocusGuard && !nextIsTypeText
             let isHardwareInput = ["click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "ax_press", "ax_set_value"].contains(action.op)
@@ -5056,6 +5073,7 @@ public final class JarvisOrchestrator {
                     expectedPID: stepPreFrontPID,
                     gestureRevision: gestureRevision,
                     expectedTextPoint: effects.focusPoint,
+                    preparedText: preparedText,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
                     shouldVerifyROI: shouldVerifyROI,
@@ -5126,6 +5144,7 @@ public final class JarvisOrchestrator {
         expectedPID: pid_t,
         gestureRevision: UInt64,
         expectedTextPoint: CGPoint? = nil,
+        preparedText: InputInjector.TextPlan? = nil,
         expectedAXTitle: String? = nil,
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
@@ -5274,7 +5293,7 @@ public final class JarvisOrchestrator {
                    stamp.inputRevision != InputInjector.shared.userInputRevision { return nil }
                 return TextStep.edit(
                     txt, mode: replace ? .replaceSelection : .insert, pid: expectedPID, point: expectedTextPoint,
-                    privacy: privacyOn, excluded: excludedApps
+                    privacy: privacyOn, excluded: excludedApps, prepared: preparedText
                 )
             }
             return finishEdit(edit, taskID: taskID, count: txt.count, replacement: replace)
@@ -6129,10 +6148,16 @@ public final class JarvisOrchestrator {
     private func verifyPostClickROIChange(
         at point: CGPoint,
         preROIHash: UInt64?,
-        preFrontPID: pid_t
+        preFrontPID: pid_t,
+        next: NextStepSignal? = nil
     ) async -> Bool {
         guard let preROIHash, preROIHash != 0 else { return false }
-        try? await Task.sleep(nanoseconds: 90_000_000)
+        if let next {
+            if await next.waitForFocus(until: .now + .milliseconds(90)) { return false }
+        } else {
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+        guard !Task.isCancelled else { return false }
         let postFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if postFrontPID != preFrontPID { return false }
         guard let postROIHash = ScreenVisionEngine.shared.currentROIDHash(at: point), postROIHash != 0 else {
