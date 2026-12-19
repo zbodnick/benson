@@ -54,6 +54,10 @@ final class TextInteractionTests: XCTestCase {
             XCTAssertNil(TextReadback(value: "🌱", selection: range))
         }
         XCTAssertNil(TextReadback(value: "🌱", selection: nil, count: 1))
+        XCTAssertNil(TextReadback(value: "a🌱b", selection: NSRange(location: 1, length: 1)))
+        XCTAssertNil(TextReadback(value: "a🌱b", selection: NSRange(location: 2, length: 1)))
+        let plant = try XCTUnwrap(TextReadback(value: "a🌱b", selection: NSRange(location: 1, length: 2)))
+        XCTAssertEqual(plant.expectedValue(inserting: "x"), "axb")
         let limit = String(repeating: "a", count: TextReadback.limit)
         XCTAssertNil(TextReadback(value: limit + "x", selection: nil))
         let full = try XCTUnwrap(TextReadback(value: limit, selection: NSRange(location: 0, length: 0)))
