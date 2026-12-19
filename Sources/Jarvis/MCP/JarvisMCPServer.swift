@@ -488,8 +488,10 @@ public enum JarvisMCPServer {
                     return textContent("Blocked scroll inside protected or Privacy Shield app", isError: true)
                 }
             }
-            InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: pt)
-            return textContent("Scrolled (dx=\(dx), dy=\(dy))")
+            guard InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: pt) == .completed else {
+                return textContent("Scroll interrupted or unavailable; check the result before continuing.", isError: true)
+            }
+            return textContent("Scroll dispatched (dx=\(dx), dy=\(dy))")
 
         case "benson_open_app", "jarvis_open_app":
             guard let app = args["app"] as? String, !app.isEmpty else {
@@ -619,15 +621,22 @@ public enum JarvisMCPServer {
         }
 
         if background && !rightButton && clickCount == 1 {
-            let axRes = AccessibilityEngine.shared.backgroundPress(at: pt)
+            let axRes = AccessibilityEngine.shared.backgroundPress(
+                at: pt, privacyShieldEnabled: prefs.enabled, excludedAppNames: prefs.excludedApps
+            )
             if axRes.ok {
                 return textContent(axRes.detail)
             }
-            InputInjector.shared.clickPreservingCursor(at: pt, clickCount: 1, rightButton: false)
+            guard axRes.allowFallback else { return textContent(axRes.detail, isError: true) }
+            guard InputInjector.shared.clickPreservingCursor(at: pt, clickCount: 1, rightButton: false) == .completed else {
+                return textContent("Background click not confirmed. Do not repeat automatically.", isError: true)
+            }
             return textContent("Background clicked (\(Int(pt.x)),\(Int(pt.y))) and restored cursor")
         }
 
-        InputInjector.shared.click(at: pt, clickCount: clickCount, rightButton: rightButton)
+        guard InputInjector.shared.click(at: pt, clickCount: clickCount, rightButton: rightButton) == .completed else {
+            return textContent("Click not confirmed. Do not repeat automatically.", isError: true)
+        }
         return textContent("Clicked (\(Int(pt.x)),\(Int(pt.y)))")
     }
 

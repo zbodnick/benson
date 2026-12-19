@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import CoreGraphics
 import Foundation
@@ -26,6 +27,10 @@ public final class InputInjector: @unchecked Sendable {
 
     private struct TapState: Sendable {
         var userInputRevision: UInt64 = 0
+        // Includes motion, wheel and modifier edges. Don't invalidate unrelated
+        // text bindings just because the user moved the pointer.
+        var gestureRevision: UInt64 = 0
+        var gestureActive = false
         var isAgentActing: Bool = false
         var actingGeneration: UInt64 = 0
         var lastSyntheticPoint: CGPoint? = nil
@@ -191,6 +196,10 @@ public final class InputInjector: @unchecked Sendable {
         tapState.withLock { $0.userInputRevision }
     }
 
+    var gestureRevision: UInt64 {
+        tapState.withLock { $0.gestureRevision }
+    }
+
     /// Begin a token-gated acting burst; pair with `endAgentActing(token:)` so an older/cancelled task
     /// can NEVER prematurely clear `isAgentActing` for a newer burst.
     @discardableResult
@@ -276,13 +285,13 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     private func runEventTapLoop() {
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.otherMouseDown.rawValue) |
-            (1 << CGEventType.mouseMoved.rawValue)
+        let types: [CGEventType] = [
+            .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown,
+            .leftMouseUp, .rightMouseUp, .otherMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
+        ]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -305,28 +314,37 @@ public final class InputInjector: @unchecked Sendable {
             return
         }
 
-        lifecycleLock.lock()
-        self.eventTap = tap
-        self.isStartingTap = false
-        lifecycleLock.unlock()
-
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        lifecycleLock.withLock {
+            self.eventTap = tap
+            self.isStartingTap = false
+        }
         CFRunLoopRun()
     }
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) {
-        // Ultra-fast idle mouseMoved path: single ~4 ns unfair-lock read, zero Date()/event.location calls!
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            tapState.withLock {
+                $0.userInputRevision &+= 1
+                $0.gestureRevision &+= 1
+            }
+            let tap = lifecycleLock.withLock { eventTap }
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.syntheticEventTag else { return }
+
+        // The legacy time/distance heuristic is blind during continuous
+        // injection. Invalidate an active gesture on the very first input.
         if type == .mouseMoved {
             let snap: (acting: Bool, synthPt: CGPoint?, synthAt: CFAbsoluteTime) = tapState.withLock { state in
-                guard state.isAgentActing else { return (false, nil, 0) }
+                state.gestureRevision &+= 1
+                guard state.isAgentActing, !state.gestureActive else { return (false, nil, 0) }
                 return (true, state.lastSyntheticPoint, state.lastSyntheticAt)
             }
             guard snap.acting else { return }
-            if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
-                return
-            }
             let sinceSynth = CFAbsoluteTimeGetCurrent() - snap.synthAt
             guard sinceSynth > Self.humanOverrideMinDelaySeconds, let synthPt = snap.synthPt else { return }
             let loc = event.location
@@ -341,22 +359,11 @@ public final class InputInjector: @unchecked Sendable {
             return
         }
 
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            tapState.withLock { $0.userInputRevision &+= 1 }
-            let tap = lifecycleLock.withLock { eventTap }
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+        tapState.withLock {
+            $0.gestureRevision &+= 1
+            if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+                $0.userInputRevision &+= 1
             }
-            return
-        }
-
-        // Ignore our own synthetic CGEvents to prevent self-hijacking hotkeys.
-        if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
-            return
-        }
-
-        if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
-            tapState.withLock { $0.userInputRevision &+= 1 }
         }
 
         // C10: Observe physical user clicks non-blockingly for Interactive Guide Mode
@@ -473,291 +480,191 @@ public final class InputInjector: @unchecked Sendable {
         event.post(tap: .cghidEventTap)
     }
 
-    // MARK: - Mouse Actions (Distance-Scaled Real-Cursor Glide)
+    // MARK: - Interruptible mouse actions
 
-    public func moveMouse(to point: CGPoint) {
-        recordSyntheticPoint(point)
-        if let ev = CGEvent(mouseEventSource: cachedEventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
-            ev.flags = []
-            tagAndPost(ev)
-        }
+    /// Pin the foreground and the physical input revision before async work.
+    public struct GestureContext: Sendable {
+        let pid: pid_t
+        let revision: UInt64
     }
 
-    /// Distance-scaled glide duration: tiny hops (<18 px) are 0 ms, short hops take 12–22 ms,
-    /// long across-screen hops smoothly ramp up to `maxDurationMs`.
+    /// Keep Task cancellation when moving blocking CG calls off MainActor.
+    @concurrent static func performGesture(_ body: @Sendable (InputInjector) -> GestureOutcome) async -> GestureOutcome {
+        body(shared)
+    }
+
+    private func execute(
+        _ gesture: LocalReflex.Gesture, preserveCursor: Bool = false, context: GestureContext?
+    ) -> GestureOutcome {
+        let revision = context?.revision ?? gestureRevision
+        let pid = context?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        guard pid > 0 else { return .wrongForeground }
+        // The stdio MCP process has no app delegate to install a tap. Arm it
+        // only on an authorized gesture, never on initialize or read-only tools.
+        if lifecycleLock.withLock({ eventTap == nil }) {
+            guard !Task.isCancelled, AXIsProcessTrusted() else { return .unavailable }
+            startHardwareMonitor()
+            let deadline = ContinuousClock.now + .milliseconds(100)
+            while lifecycleLock.withLock({ isStartingTap }) {
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return .unavailable }
+                usleep(1_000)
+            }
+        }
+        guard let tap = lifecycleLock.withLock({ eventTap }),
+              let generation = tapState.withLock({ state -> UInt64? in
+                  guard !state.gestureActive else { return nil }
+                  state.gestureActive = true
+                  return state.actingGeneration
+              }) else { return .unavailable }
+        defer { tapState.withLock { $0.gestureActive = false } }
+        guard !CGEventSource.buttonState(.hidSystemState, button: .left),
+              !CGEventSource.buttonState(.hidSystemState, button: .right),
+              !CGEventSource.buttonState(.hidSystemState, button: .center) else { return .takeover }
+
+        func stop() -> GestureOutcome? {
+            guard !Task.isCancelled else { return .cancelled }
+            guard CGEvent.tapIsEnabled(tap: tap), !isSecureInputActive() else { return .unavailable }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .wrongForeground }
+            return tapState.withLock { state in
+                if state.gestureRevision != revision { return .takeover }
+                if state.actingGeneration != generation { return .cancelled }
+                return nil
+            }
+        }
+
+        var reservedUp: CGEvent?
+        func mouse(_ type: CGEventType, _ point: CGPoint, _ button: CGMouseButton = .left) -> CGEvent? {
+            let event = CGEvent(mouseEventSource: cachedEventSource, mouseType: type,
+                                mouseCursorPosition: point, mouseButton: button)
+            event?.flags = []
+            return event
+        }
+
+        func send(_ event: LocalReflex.Event) -> Bool {
+            let cg: CGEvent
+            switch event {
+            case let .move(point):
+                guard let move = mouse(.mouseMoved, point) else { return false }
+                cg = move
+            case let .down(point, right, count):
+                let button: CGMouseButton = right ? .right : .left
+                guard let down = mouse(right ? .rightMouseDown : .leftMouseDown, point, button),
+                      let up = mouse(right ? .rightMouseUp : .leftMouseUp, point, button) else { return false }
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                down.setDoubleValueField(.mouseEventPressure, value: 1)
+                reservedUp = up
+                cg = down
+            case let .drag(point, previous):
+                guard let drag = mouse(.leftMouseDragged, point) else { return false }
+                drag.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
+                drag.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+                drag.setDoubleValueField(.mouseEventPressure, value: 1)
+                cg = drag
+            case let .up(point):
+                guard let up = reservedUp else { return false }
+                reservedUp = nil
+                up.location = point
+                up.timestamp = DispatchTime.now().uptimeNanoseconds
+                tagAndPost(up)
+                return true
+            case let .scroll(x, y):
+                guard let wheel = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel,
+                                          wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0) else { return false }
+                wheel.flags = []
+                cg = wheel
+            case let .restore(point):
+                guard stop() == nil, CGWarpMouseCursorPosition(point) == .success else { return false }
+                recordSyntheticPoint(point)
+                return true
+            }
+            guard stop() == nil else { return false }
+            tagAndPost(cg)
+            switch event {
+            case let .move(point), let .drag(point, _):
+                recordSyntheticPoint(point)
+                onCursorGlideFrame?(point)
+            default: break
+            }
+            return true
+        }
+
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        return LocalReflex(now: clock, observe: {
+            let time = clock()
+            guard let point = CGEvent(source: nil)?.location else { return nil }
+            return .init(point: point, time: time)
+        }, stop: stop, sleep: { usleep($0) }, send: send).run(gesture, preserveCursor: preserveCursor)
+    }
+
     public static func scaledGlideDurationMs(distance: CGFloat, maxDurationMs: Int) -> Int {
-        guard distance >= 18, maxDurationMs > 0 else { return 0 }
-        let floorMs = min(12, maxDurationMs)
-        let frac = min(1.0, max(0.0, Double(distance - 18.0) / 560.0))
-        let scaled = Int((Double(floorMs) + frac * Double(maxDurationMs - floorMs)).rounded())
-        return min(maxDurationMs, max(floorMs, scaled))
+        LocalReflex.glideDuration(distance: distance, maxMs: maxDurationMs)
     }
 
-    /// Glides the real macOS cursor smoothly along an ease-out curve (distance-scaled 12–38 ms) right onto
-    /// the target before clicking — snappy, natural, and locked 1:1 with the custom Jarvis cursor.
-    public func glideMouse(to target: CGPoint, durationMs: Int = 38) {
-        let start = currentMouseLocation()
-        let dist = hypot(target.x - start.x, target.y - start.y)
-        let effectiveDurationMs = Self.scaledGlideDurationMs(distance: dist, maxDurationMs: durationMs)
-        guard effectiveDurationMs > 0 else {
-            moveMouse(to: target)
-            onCursorGlideFrame?(target)
-            return
-        }
-        let steps = min(9, max(3, Int(dist / 130) + 3))
-        let stepSleepUs = useconds_t(max(2_500, (effectiveDurationMs * 1000) / steps))
-        for i in 1...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let u = 1.0 - t
-            let eased = 1.0 - (u * u * u)
-            let pt = CGPoint(
-                x: start.x + (target.x - start.x) * eased,
-                y: start.y + (target.y - start.y) * eased
-            )
-            moveMouse(to: pt)
-            onCursorGlideFrame?(pt)
-            if i < steps {
-                usleep(stepSleepUs)
-            }
-        }
+    @discardableResult
+    public func moveMouse(to point: CGPoint) -> GestureOutcome {
+        glideMouse(to: point, durationMs: 0)
     }
 
-    public func click(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false) {
-        let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
-        let button: CGMouseButton = rightButton ? .right : .left
-
-        glideMouse(to: point, durationMs: 38)
-        usleep(6_000)
-
-        for n in 1...max(1, clickCount) {
-            recordSyntheticPoint(point)
-            if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
-               let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
-                down.flags = []
-                up.flags = []
-                down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                tagAndPost(down)
-                usleep(28_000)
-                tagAndPost(up)
-                if n < clickCount { usleep(24_000) }
-            }
-        }
+    @discardableResult
+    public func glideMouse(to target: CGPoint, durationMs: Int = 38, context: GestureContext? = nil) -> GestureOutcome {
+        execute(.move(target, durationMs: durationMs), context: context)
     }
 
-    /// Smoothly restores the physical OS pointer via `CGWarpMouseCursorPosition` (suppresses extraneous
-    /// hover-exit events and prevents false human-override preemption).
-    private func warpRestorePhysicalCursor(to point: CGPoint) {
-        recordSyntheticPoint(point)
-        CGWarpMouseCursorPosition(point)
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    @discardableResult
+    public func click(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false,
+                      context: GestureContext? = nil) -> GestureOutcome {
+        execute(.click(point, count: clickCount, right: rightButton), context: context)
     }
 
-    /// Background Mode non-hijacking click: NEVER calls `glideMouse` on the user's physical mouse.
-    /// Animates only Jarvis's HUD cursor, fires an instant 28 ms click at `point`, waits 25 ms post-up
-    /// so target apps register the click, and smoothly restores the physical pointer via `CGWarpMouseCursorPosition`.
-    public func clickPreservingCursor(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false) {
-        let savedCursor = currentMouseLocation()
-        let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
-        let button: CGMouseButton = rightButton ? .right : .left
-
-        onCursorGlideFrame?(point)
-        moveMouse(to: point)
-        usleep(6_000)
-        for n in 1...max(1, clickCount) {
-            recordSyntheticPoint(point)
-            if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
-               let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
-                down.flags = []
-                up.flags = []
-                down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                tagAndPost(down)
-                usleep(28_000)
-                tagAndPost(up)
-                if n < clickCount { usleep(24_000) }
-            }
-        }
-        usleep(25_000)
-        warpRestorePhysicalCursor(to: savedCursor)
+    @discardableResult
+    public func clickPreservingCursor(at point: CGPoint, clickCount: Int = 1, rightButton: Bool = false,
+                                     context: GestureContext? = nil) -> GestureOutcome {
+        execute(.click(point, count: clickCount, right: rightButton), preserveCursor: true, context: context)
     }
 
-    /// Background Mode non-hijacking hover: animates Jarvis's custom HUD cursor and triggers hover at `point`
-    /// without gliding the user's OS mouse. Pass `restoreCursor: false` to keep the pointer parked over
-    /// hover-revealed controls until the next screenshot turn.
-    public func hoverPreservingCursor(at point: CGPoint, restoreCursor: Bool = true) {
-        let savedCursor = restoreCursor ? currentMouseLocation() : nil
-        onCursorGlideFrame?(point)
-        moveMouse(to: point)
-        usleep(Self.hoverPreservingCursorDelayUs)
-        if let savedCursor {
-            warpRestorePhysicalCursor(to: savedCursor)
-        }
+    @discardableResult
+    public func hoverPreservingCursor(at point: CGPoint, restoreCursor: Bool = true,
+                                     context: GestureContext? = nil) -> GestureOutcome {
+        execute(.move(point, durationMs: 0, dwellUs: Self.hoverPreservingCursorDelayUs),
+                preserveCursor: restoreCursor, context: context)
     }
 
-    /// C4: Reliable HTML5/Canvas/Game drag (Chess.com, Figma, native macOS):
-    /// sets clickState=1 & pressure=1.0, holds 45 ms on mouseDown before moving, stamps per-step
-    /// deltaX/deltaY on `.leftMouseDragged`, and holds 35 ms at `end` before `.leftMouseUp`.
-    public func drag(from start: CGPoint, to end: CGPoint) {
-        glideMouse(to: start, durationMs: 80)
-        usleep(18_000)
-        recordSyntheticPoint(start)
-        if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
-            down.flags = []
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.setDoubleValueField(.mouseEventPressure, value: 1.0)
-            tagAndPost(down)
-        }
-        usleep(45_000)
-
-        let steps = 14
-        var prev = start
-        for i in 1...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            recordSyntheticPoint(p)
-            if let dragEv = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
-                dragEv.flags = []
-                dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
-                dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
-                dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
-                tagAndPost(dragEv)
-            }
-            prev = p
-            onCursorGlideFrame?(p)
-            usleep(12_000)
-        }
-        usleep(35_000)
-        if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
-            up.flags = []
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            tagAndPost(up)
-        }
+    @discardableResult
+    public func drag(from start: CGPoint, to end: CGPoint, context: GestureContext? = nil) -> GestureOutcome {
+        execute(.drag(start, end), context: context)
     }
 
-    /// Background Mode drag: HTML5/canvas-safe drag without gliding physical cursor, restoring via `CGWarpMouseCursorPosition`.
-    public func dragPreservingCursor(from start: CGPoint, to end: CGPoint) {
-        let savedCursor = currentMouseLocation()
-        onCursorGlideFrame?(start)
-        moveMouse(to: start)
-        usleep(14_000)
-        recordSyntheticPoint(start)
-        if let down = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
-            down.flags = []
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.setDoubleValueField(.mouseEventPressure, value: 1.0)
-            tagAndPost(down)
-        }
-        usleep(45_000)
-
-        let steps = 14
-        var prev = start
-        for i in 1...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            recordSyntheticPoint(p)
-            if let dragEv = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
-                dragEv.flags = []
-                dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
-                dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
-                dragEv.setDoubleValueField(.mouseEventPressure, value: 1.0)
-                tagAndPost(dragEv)
-            }
-            prev = p
-            onCursorGlideFrame?(p)
-            usleep(12_000)
-        }
-        usleep(35_000)
-        if let up = CGEvent(mouseEventSource: cachedEventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
-            up.flags = []
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            tagAndPost(up)
-        }
-        usleep(25_000)
-        warpRestorePhysicalCursor(to: savedCursor)
+    @discardableResult
+    public func dragPreservingCursor(from start: CGPoint, to end: CGPoint, context: GestureContext? = nil) -> GestureOutcome {
+        execute(.drag(start, end), preserveCursor: true, context: context)
     }
 
-    public func scroll(deltaY: Int32, deltaX: Int32 = 0, at point: CGPoint? = nil, preserveCursor: Bool = false) {
-        guard deltaY != 0 || deltaX != 0 else { return }
-        // Route through stepped `scrollSmooth` (~28 px per line tick) instead of a single giant discrete `.line`
-        // event so Chromium, Electron, and native scroll views respond smoothly and predictably.
-        let pixelsPerLine: Int64 = 28
-        let totalY = Int32(clamping: Int64(deltaY) * pixelsPerLine)
-        let totalX = Int32(clamping: Int64(deltaX) * pixelsPerLine)
+    @discardableResult
+    public func scroll(deltaY: Int32, deltaX: Int32 = 0, at point: CGPoint? = nil, preserveCursor: Bool = false,
+                       context: GestureContext? = nil) -> GestureOutcome {
         let mag = max(abs(Int(deltaY)), abs(Int(deltaX)))
-        let steps = min(8, max(3, mag))
-        let stepDelayUs: useconds_t = mag >= 10 ? 9_000 : 11_000
-        scrollSmooth(
-            totalPixelsY: totalY,
-            steps: steps,
-            stepDelayUs: stepDelayUs,
-            at: point,
-            preserveCursor: preserveCursor,
-            totalPixelsX: totalX
+        return scrollSmooth(
+            totalPixelsY: Int32(clamping: Int64(deltaY) * 28),
+            steps: min(8, max(3, mag)),
+            stepDelayUs: mag >= 10 ? 9_000 : 11_000,
+            at: point, preserveCursor: preserveCursor,
+            totalPixelsX: Int32(clamping: Int64(deltaX) * 28), context: context
         )
     }
 
-    /// Silky trackpad-style ease-out pixel scroll burst (~45–110 ms) for instant live voice scrolling
-    /// (front-loaded so motion starts on millisecond 0 and glides smoothly without blocking MainActor).
-    /// When `point` is supplied (e.g. cursor parked on the menu bar/Dock), temporarily scrolls there and restores the pointer.
+    @discardableResult
     public func scrollSmooth(
         totalPixelsY: Int32,
         steps: Int = 6,
         stepDelayUs: useconds_t = 11_000,
         at point: CGPoint? = nil,
         preserveCursor: Bool = true,
-        totalPixelsX: Int32 = 0
-    ) {
-        let savedCursor: CGPoint?
-        if let point {
-            if preserveCursor {
-                savedCursor = currentMouseLocation()
-                onCursorGlideFrame?(point)
-                moveMouse(to: point)
-                usleep(8_000)
-            } else {
-                savedCursor = nil
-                glideMouse(to: point, durationMs: 38)
-                usleep(8_000)
-            }
-        } else {
-            savedCursor = nil
-        }
-        defer {
-            if let savedCursor {
-                usleep(12_000)
-                warpRestorePhysicalCursor(to: savedCursor)
-            }
-        }
-        let count = max(1, steps)
-        let denom = Double(count * (count + 1)) / 2.0
-        var remainingY = totalPixelsY
-        var remainingX = totalPixelsX
-        for i in 0..<count {
-            let chunkY: Int32
-            let chunkX: Int32
-            if i == count - 1 {
-                chunkY = remainingY
-                chunkX = remainingX
-            } else {
-                let weight = Double(count - i) / denom
-                chunkY = Int32((Double(totalPixelsY) * weight).rounded())
-                chunkX = Int32((Double(totalPixelsX) * weight).rounded())
-                remainingY &-= chunkY
-                remainingX &-= chunkX
-            }
-            if chunkY != 0 || chunkX != 0 {
-                if let scrollEv = CGEvent(scrollWheelEvent2Source: cachedEventSource, units: .pixel, wheelCount: 2, wheel1: chunkY, wheel2: chunkX, wheel3: 0) {
-                    scrollEv.flags = []
-                    tagAndPost(scrollEv)
-                }
-            }
-            if i < count - 1 {
-                usleep(stepDelayUs)
-            }
-        }
+        totalPixelsX: Int32 = 0,
+        context: GestureContext? = nil
+    ) -> GestureOutcome {
+        execute(.scroll(point, x: totalPixelsX, y: totalPixelsY, steps: steps, delayUs: stepDelayUs),
+                preserveCursor: preserveCursor, context: context)
     }
 
     // MARK: - Keyboard Actions (Draft.js / React & Native macOS Safe)

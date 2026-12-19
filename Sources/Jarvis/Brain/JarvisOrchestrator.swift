@@ -65,6 +65,9 @@ private struct ResolvedSafetyTarget: Sendable {
 }
 
 private struct SingleExecResult: Sendable {
+    static let gestureStopped = SingleExecResult(
+        "Gesture stopped. Check the result before continuing.", failed: true, interruptedGesture: true
+    )
     let detail: String
     let clickedPoint: CGPoint?
     let failed: Bool
@@ -74,6 +77,7 @@ private struct SingleExecResult: Sendable {
     let deferredRect: CGRect?
     let hardBlocked: Bool
     let userCancelled: Bool
+    let interruptedGesture: Bool
 
     init(
         _ detail: String,
@@ -84,7 +88,8 @@ private struct SingleExecResult: Sendable {
         deferredRisk: SafetyRisk? = nil,
         deferredRect: CGRect? = nil,
         hardBlocked: Bool = false,
-        userCancelled: Bool = false
+        userCancelled: Bool = false,
+        interruptedGesture: Bool = false
     ) {
         self.detail = detail
         self.clickedPoint = clickedPoint
@@ -95,6 +100,7 @@ private struct SingleExecResult: Sendable {
         self.deferredRect = deferredRect
         self.hardBlocked = hardBlocked
         self.userCancelled = userCancelled
+        self.interruptedGesture = interruptedGesture
     }
 }
 
@@ -372,7 +378,8 @@ public final class JarvisOrchestrator {
     private let dictation = DictationSession()
 
     /// Serial chain for instant 0ms live voice scrolling ("scroll down ... more ... more ... up").
-    private var liveScrollChain: Task<Void, Never>?
+    private var liveScrollChain: Task<Bool, Never>?
+    private var queuedScrolls = 0
     private var liveScrollToken: UUID?
     private var lastLiveScrollEndedAt: CFAbsoluteTime = 0
 
@@ -553,6 +560,8 @@ public final class JarvisOrchestrator {
     // MARK: - Instant 0ms Live Voice Scrolling ("scroll down ... more ... more ... up")
 
     public func performLiveScroll(_ step: LiveScrollStep) {
+        guard queuedScrolls < 8 else { return }
+        let revision = InputInjector.shared.gestureRevision
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
         let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
@@ -574,21 +583,39 @@ public final class JarvisOrchestrator {
             }
         }()
 
-        let frontPID = frontApp?.processIdentifier ?? 0
+        guard let frontPID = frontApp?.processIdentifier, frontPID > 0,
+              !frontName.isEmpty, !frontBundle.isEmpty else { return }
+        let context = InputInjector.GestureContext(pid: frontPID, revision: revision)
         let screens = Self.screenVisibleFramesTopLeft()
         let selfBundle = Bundle.main.bundleIdentifier ?? ""
         let prev = liveScrollChain
         let scrollToken = UUID()
         liveScrollToken = scrollToken
+        queuedScrolls += 1
         liveScrollChain = Task { @MainActor [weak self] in
-            await prev?.value
-            guard !Task.isCancelled else { return }
+            defer {
+                self?.queuedScrolls -= 1
+                if let self, self.liveScrollToken == scrollToken {
+                    self.liveScrollChain = nil
+                    self.liveScrollToken = nil
+                    self.lastLiveScrollEndedAt = CFAbsoluteTimeGetCurrent()
+                }
+            }
+            // Cancelling the tail must also reach the burst currently running.
+            if let prev {
+                let completed = await withTaskCancellationHandler(operation: { await prev.value }, onCancel: { prev.cancel() })
+                guard completed else { return false }
+            }
+            guard !Task.isCancelled, InputInjector.shared.gestureRevision == revision,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID,
+                  state.enablePrivacyShield == privacyOn,
+                  !privacyOn || state.excludedAppNameSet() == excludedApps else { return false }
             if !state.drawings.isEmpty {
                 state.clearEphemeralDrawings()
             }
-            await Task.detached(priority: .high) {
-                let cursor = InputInjector.shared.currentMouseLocation()
-                let winFrame = frontPID > 0 ? AccessibilityEngine.shared.focusedWindowHint(for: frontPID)?.frame : nil
+            let outcome = await InputInjector.performGesture { input in
+                guard let cursor = CGEvent(source: nil)?.location else { return .unavailable }
+                let winFrame = AccessibilityEngine.shared.focusedWindowHint(for: frontPID)?.frame
                 let fallbackPt = Self.resolveFallbackScrollPoint(
                     cursor: cursor,
                     screens: screens,
@@ -596,19 +623,17 @@ public final class JarvisOrchestrator {
                     selfBundleID: selfBundle,
                     frontmostAppName: frontName
                 )
-                InputInjector.shared.scrollSmooth(
+                if let hit = AccessibilityEngine.shared.hitTestElementDetailed(at: fallbackPt ?? cursor),
+                   hit.pid != frontPID { return .wrongForeground }
+                return input.scrollSmooth(
                     totalPixelsY: pixels,
                     steps: ticks,
                     at: fallbackPt,
-                    preserveCursor: true
+                    preserveCursor: true, context: context
                 )
-            }.value
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
-            if let self, self.liveScrollToken == scrollToken {
-                self.liveScrollChain = nil
-                self.liveScrollToken = nil
-                self.lastLiveScrollEndedAt = CFAbsoluteTimeGetCurrent()
             }
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            return outcome == .completed
         }
     }
 
@@ -3720,7 +3745,7 @@ public final class JarvisOrchestrator {
                 let reply = await TextStep.find(
                     findQuery, pid: frontAppNow?.processIdentifier ?? 0, privacy: privacyOn, excluded: excludedApps
                 )
-                if !reply.isEmpty, let taskID { stopForUnconfirmedEdit(taskID: taskID, detail: reply) }
+                if !reply.isEmpty, let taskID { stopForUnconfirmedAction(taskID: taskID, detail: reply) }
                 return (reply, nil)
             }
         }
@@ -3786,7 +3811,7 @@ public final class JarvisOrchestrator {
                 guard !Task.isCancelled else { return ("", nil) }
                 guard let receipt = edit?.receipt, edit?.verified == true else {
                     let detail = edit?.detail ?? TextStep.unavailable
-                    if let taskID { stopForUnconfirmedEdit(taskID: taskID, detail: detail) }
+                    if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: detail) }
                     return (detail, nil)
                 }
                 InteractionTrace.current?.count(.verifiedEdit)
@@ -4015,6 +4040,7 @@ public final class JarvisOrchestrator {
 
                     func clickOCRHitSafely(_ hit: OCRHit) async -> Bool {
                         let pt = hit.center
+                        let revision = InputInjector.shared.gestureRevision
                         guard !StatusPillController.shared.overlapsActiveConfirmation(pt) else { return false }
                         let didClick = await self.withOverlayDodge(for: pt) { () -> Bool in
                             let liveHit = await Self.hitTestElementDetailedOffMain(at: pt)
@@ -4042,17 +4068,23 @@ public final class JarvisOrchestrator {
                             ScreenVisionEngine.shared.invalidateBufferedFrame()
                             await self.wakeUnfocusedWindowIfNeeded(
                                 at: pt,
+                                context: .init(pid: frontPID, revision: revision),
                                 excludedApps: excludedApps,
                                 privacyEnabled: privacyOn,
                                 knownTarget: knownTarget
                             )
-                            _ = await self.performClickRespectingBackgroundMode(
+                            let result = await self.performClickRespectingBackgroundMode(
                                 at: pt,
                                 clickCount: 1,
                                 rightButton: false,
+                                context: .init(pid: knownTarget?.pid ?? frontPID, revision: revision),
                                 privacyShieldEnabled: privacyOn,
                                 excludedAppNames: excludedApps
                             )
+                            guard result != nil else {
+                                if let taskID { self.stopForUnconfirmedAction(taskID: taskID, detail: SingleExecResult.gestureStopped.detail) }
+                                return false
+                            }
                             return true
                         }
                         if didClick {
@@ -4095,6 +4127,8 @@ public final class JarvisOrchestrator {
                             }
                             return ("", nil)
                         }
+                        if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: res.detail) }
+                        return (nil, nil)
                     }
 
                     // 2. Fast local OCR BEFORE decision-model round-trip (~10–30 ms vs ~150 ms)
@@ -4132,6 +4166,8 @@ public final class JarvisOrchestrator {
                                 }
                                 return ("", nil)
                             }
+                            if let taskID { stopForUnconfirmedAction(taskID: taskID, detail: res.detail) }
+                            return (nil, nil)
                         }
                     }
 
@@ -4169,6 +4205,7 @@ public final class JarvisOrchestrator {
     private enum OCRDodgeOutcome: Sendable {
         case clicked(detail: String, preROIHash: UInt64?, preFrontPID: pid_t)
         case risk(SafetyRisk, CGRect?)
+        case stopped
     }
 
     /// Combines Status Pill and HUD reply-panel dodges into a single non-overlapping window so top-center
@@ -4232,7 +4269,7 @@ public final class JarvisOrchestrator {
     }
 
     private nonisolated static func pointerLogicalPoint(for action: ActionStep, frame: CapturedFrame?) -> CGPoint? {
-        guard action.op == "click" || action.op == "double_click" || action.op == "right_click" || action.op == "hover" || action.op == "drag",
+        guard action.op == "click" || action.op == "double_click" || action.op == "right_click" || action.op == "hover" || action.op == "drag" || action.op == "scroll",
               let x = action.x, let y = action.y, x.isFinite, y.isFinite else {
             return nil
         }
@@ -4259,8 +4296,8 @@ public final class JarvisOrchestrator {
 
     // Killing just the stream leaves its unconsumed suffix eligible for batch execution.
     // End the command instead: neither a queued Return nor a fresh model turn may replay
-    // an edit that the app might already have accepted.
-    private func stopForUnconfirmedEdit(taskID: UUID, detail: String) {
+    // an edit or gesture that the app might already have accepted.
+    private func stopForUnconfirmedAction(taskID: UUID, detail: String) {
         guard isTaskStillCurrent(taskID) else { return }
         activeTrace?.outcome(.uncertain)
         activeTask?.cancel()
@@ -4392,6 +4429,7 @@ public final class JarvisOrchestrator {
                     break
                 }
 
+                let gestureRevision = InputInjector.shared.gestureRevision
                 let frontApp = NSWorkspace.shared.frontmostApplication
                 let liveFrontApp = frontApp?.localizedName ?? desktop.appName
                 let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
@@ -4477,6 +4515,10 @@ public final class JarvisOrchestrator {
                             taskID: self.taskID,
                             alreadyDodged: true,
                             knownTarget: known,
+                            observation: self.desktop,
+                            initialStep: self.executedCount == 0,
+                            expectedPID: stepPreFrontPID,
+                            gestureRevision: gestureRevision,
                             allowConfirmation: false,
                             shouldVerifyROI: false,
                             clearExistingEphemeralDrawings: shouldClearDrawings
@@ -4513,7 +4555,7 @@ public final class JarvisOrchestrator {
                         }
                     }
                     guard !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else { break }
-                    if action.op == "hover" { didHover = true }
+                    if action.op == "hover", !exec.failed { didHover = true }
                 } else {
                     let target = await orchestrator.resolveActionTargetForSafety(action, frame: frame)
                     if JarvisOrchestrator.evaluateResolvedTargetSafety(
@@ -4565,6 +4607,7 @@ public final class JarvisOrchestrator {
                         observation: desktop,
                         initialStep: executedCount == 0,
                         expectedPID: stepPreFrontPID,
+                        gestureRevision: gestureRevision,
                         expectedTextPoint: orchestrator.effects.focusPoint,
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
@@ -4585,8 +4628,8 @@ public final class JarvisOrchestrator {
                     didClearInlineDrawings = true
                 }
                 executedCount += 1
-                if exec.failed && TextStep.isEdit(action.op) {
-                    orchestrator.stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
+                if exec.interruptedGesture || (exec.failed && TextStep.isEdit(action.op)) {
+                    orchestrator.stopForUnconfirmedAction(taskID: taskID, detail: exec.detail)
                     return
                 }
                 if exec.failed { anyActionFailed = true; InteractionTrace.current?.count(.failedStep) }
@@ -4749,6 +4792,7 @@ public final class JarvisOrchestrator {
                 return (log, didNavOrSearch, didHover, anyActionFailed, true, roiUnchanged, lastClickPoint)
             }
 
+            let gestureRevision = InputInjector.shared.gestureRevision
             let frontApp = NSWorkspace.shared.frontmostApplication
             let liveFrontApp = frontApp?.localizedName ?? desktop.appName
             let liveFrontBundle = frontApp?.bundleIdentifier ?? desktop.bundleID
@@ -4827,6 +4871,10 @@ public final class JarvisOrchestrator {
                         taskID: taskID,
                         alreadyDodged: true,
                         knownTarget: known,
+                        observation: desktop,
+                        initialStep: idx == 0 && streamedCount == 0,
+                        expectedPID: stepPreFrontPID,
+                        gestureRevision: gestureRevision,
                         allowConfirmation: true,
                         shouldVerifyROI: false,
                         clearExistingEphemeralDrawings: shouldClearDrawings
@@ -4878,6 +4926,10 @@ public final class JarvisOrchestrator {
                             taskID: taskID,
                             alreadyDodged: true,
                             knownTarget: known,
+                            observation: desktop,
+                            initialStep: idx == 0 && streamedCount == 0,
+                            expectedPID: stepPreFrontPID,
+                            gestureRevision: gestureRevision,
                             allowConfirmation: true,
                             shouldVerifyROI: false,
                             clearExistingEphemeralDrawings: shouldClearDrawings
@@ -4927,7 +4979,7 @@ public final class JarvisOrchestrator {
                         exec = rawExec
                     }
                 }
-                if action.op == "hover" { didHover = true }
+                if action.op == "hover", !exec.failed { didHover = true }
             } else {
                 let target = await resolveActionTargetForSafety(action, frame: frame)
                 if let risk = Self.evaluateResolvedTargetSafety(
@@ -4983,6 +5035,7 @@ public final class JarvisOrchestrator {
                     observation: desktop,
                     initialStep: idx == 0 && streamedCount == 0,
                     expectedPID: stepPreFrontPID,
+                    gestureRevision: gestureRevision,
                     expectedTextPoint: effects.focusPoint,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
@@ -5006,8 +5059,8 @@ public final class JarvisOrchestrator {
                 didClearInlineDrawings = true
             }
             if exec.failed { anyActionFailed = true; InteractionTrace.current?.count(.failedStep) }
-            if exec.failed && TextStep.isEdit(action.op) {
-                stopForUnconfirmedEdit(taskID: taskID, detail: exec.detail)
+            if exec.interruptedGesture || (exec.failed && TextStep.isEdit(action.op)) {
+                stopForUnconfirmedAction(taskID: taskID, detail: exec.detail)
                 break
             }
             if exec.roiUnchanged { roiUnchanged = true }
@@ -5051,7 +5104,8 @@ public final class JarvisOrchestrator {
         knownTarget: (pid: pid_t, appName: String, bundleID: String)? = nil,
         observation: DesktopContextSnapshot? = nil,
         initialStep: Bool = false,
-        expectedPID: pid_t = 0,
+        expectedPID: pid_t,
+        gestureRevision: UInt64,
         expectedTextPoint: CGPoint? = nil,
         expectedAXTitle: String? = nil,
         allowConfirmation: Bool = true,
@@ -5064,11 +5118,19 @@ public final class JarvisOrchestrator {
         let executionStart = ContinuousClock.now
         defer { InteractionTrace.current?.record(.execution, since: executionStart) }
         if Self.isScreenMutatingOp(a.op) { InteractionTrace.current?.count(.attempted) }
+        let gestureContext = InputInjector.GestureContext(pid: expectedPID, revision: gestureRevision)
+        if ["drag", "hover", "scroll", "click", "double_click", "right_click", "ocr_click"].contains(a.op) {
+            guard !Task.isCancelled, expectedPID > 0,
+                  !initialStep || observation?.pid == expectedPID,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
+                  InputInjector.shared.gestureRevision == gestureRevision else { return .gestureStopped }
+        }
+
         let chord = a.op == "key" ? [a.key ?? ""] : (a.op == "hotkey" ? a.keys ?? [] : [])
         let isReturn = ExpectedEffects<TextEditReceipt>.isReturn(chord)
         if let taskID, isReturn, effects.submitted {
             let detail = "Return was already dispatched. Check the result before trying again."
-            stopForUnconfirmedEdit(taskID: taskID, detail: detail)
+            stopForUnconfirmedAction(taskID: taskID, detail: detail)
             return SingleExecResult(detail, failed: true)
         }
         if let taskID, let receipt = effects.prerequisite(for: a.op) {
@@ -5091,7 +5153,7 @@ public final class JarvisOrchestrator {
             }
             guard isTaskStillCurrent(taskID), valid, steeringQueue.isEmpty else {
                 let detail = "The edit or its destination changed. Check the draft before continuing."
-                if steeringQueue.isEmpty { stopForUnconfirmedEdit(taskID: taskID, detail: detail) }
+                if steeringQueue.isEmpty { stopForUnconfirmedAction(taskID: taskID, detail: detail) }
                 return SingleExecResult(detail, failed: true)
             }
         }
@@ -5281,7 +5343,7 @@ public final class JarvisOrchestrator {
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
             }
-            return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
+            return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok, interruptedGesture: !r.ok)
 
         case "ax_set_value":
             guard let id = a.id, let text = a.text, let observation, AccessibilityEngine.shared.isCurrent(observation),
@@ -5368,22 +5430,27 @@ public final class JarvisOrchestrator {
                     let known: (pid: pid_t, appName: String, bundleID: String)? = liveHit.map { ($0.pid, $0.appName, $0.bundleID) }
                     await self.wakeUnfocusedWindowIfNeeded(
                         at: pt,
+                        context: gestureContext,
                         excludedApps: excludedApps,
                         privacyEnabled: privacyOn,
                         knownTarget: known
                     )
-                    let bgDetail = await self.performClickRespectingBackgroundMode(
+                    guard let detail = await self.performClickRespectingBackgroundMode(
                         at: pt,
                         clickCount: 1,
                         rightButton: false,
+                        context: .init(pid: known?.pid ?? expectedPID, revision: gestureRevision),
+                        successDetail: "\(labelDesc) at \(displayCoords)",
                         privacyShieldEnabled: privacyOn,
                         excludedAppNames: excludedApps,
                         displayCoords: displayCoords
-                    )
-                    return .clicked(detail: bgDetail ?? "\(labelDesc) at \(displayCoords)", preROIHash: preROIHash, preFrontPID: preFrontPID)
+                    ) else { return .stopped }
+                    return .clicked(detail: detail, preROIHash: preROIHash, preFrontPID: preFrontPID)
                 }
 
                 switch outcome {
+                case .stopped:
+                    return .gestureStopped
                 case .risk(let risk, let targetRect):
                     if !allowConfirmation {
                         return SingleExecResult("Deferred safety check for \(risk.summary)", deferredRisk: risk, deferredRect: targetRect)
@@ -5407,21 +5474,24 @@ public final class JarvisOrchestrator {
                     let (bgDetail, preROIHash): (String?, UInt64?) = await withOverlayDodge(for: pt) {
                         let roi = shouldVerifyROI ? ScreenVisionEngine.shared.currentROIDHash(at: pt) : nil
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
-                        await self.wakeUnfocusedWindowIfNeeded(at: pt, excludedApps: excludedApps, privacyEnabled: privacyOn)
+                        await self.wakeUnfocusedWindowIfNeeded(at: pt, context: gestureContext, excludedApps: excludedApps, privacyEnabled: privacyOn)
                         let detail = await self.performClickRespectingBackgroundMode(
                             at: pt,
                             clickCount: 1,
                             rightButton: false,
+                            context: gestureContext,
+                            successDetail: "\(labelDesc) at \(displayCoords)",
                             privacyShieldEnabled: privacyOn,
                             excludedAppNames: excludedApps,
                             displayCoords: displayCoords
                         )
                         return (detail, roi)
                     }
+                    guard let bgDetail else { return .gestureStopped }
                     state.moveAgentCursor(to: pt, clicked: true)
                     let waited = shouldVerifyROI && (preROIHash ?? 0) != 0
                     let unchanged = waited ? await verifyPostClickROIChange(at: pt, preROIHash: preROIHash, preFrontPID: preFrontPID) : false
-                    return SingleExecResult(bgDetail ?? "\(labelDesc) at \(displayCoords)", clickedPoint: pt, failed: false, roiUnchanged: unchanged, waitedForROI: waited)
+                    return SingleExecResult(bgDetail, clickedPoint: pt, failed: false, roiUnchanged: unchanged, waitedForROI: waited)
 
                 case .clicked(let detail, let preROIHash, let preFrontPID):
                     state.moveAgentCursor(to: pt, clicked: true)
@@ -5494,23 +5564,16 @@ public final class JarvisOrchestrator {
                 return SingleExecResult("Blocked hover overlapping active confirmation card", failed: true)
             }
             let bgMode = state.backgroundModeEnabled
-            state.moveAgentCursor(to: pt, clicked: false, autoHideAfter: 0.9)
-            let performHover: @MainActor () async -> Void = {
-                if bgMode {
-                    await Task.detached(priority: .high) {
-                        InputInjector.shared.hoverPreservingCursor(at: pt, restoreCursor: false)
-                    }.value
-                } else {
-                    await Task.detached(priority: .high) {
-                        InputInjector.shared.glideMouse(to: pt, durationMs: 35)
-                    }.value
+            if let knownTarget, knownTarget.pid != expectedPID { return .gestureStopped }
+            let performHover: @MainActor () async -> GestureOutcome = {
+                await InputInjector.performGesture { input in
+                    bgMode
+                        ? input.hoverPreservingCursor(at: pt, restoreCursor: false, context: gestureContext)
+                        : input.glideMouse(to: pt, durationMs: 35, context: gestureContext)
                 }
             }
-            if alreadyDodged {
-                await performHover()
-            } else {
-                await withOverlayDodge(for: pt, performHover)
-            }
+            let outcome = alreadyDodged ? await performHover() : await withOverlayDodge(for: pt, performHover)
+            guard outcome == .completed else { return .gestureStopped }
             return SingleExecResult("hovered \(formatFeedbackPoint(pt, submittedX: a.x, submittedY: a.y))")
 
         case "click", "double_click", "right_click":
@@ -5526,6 +5589,7 @@ public final class JarvisOrchestrator {
             let performClick: @MainActor () async -> String? = {
                 await self.wakeUnfocusedWindowIfNeeded(
                     at: pt,
+                    context: gestureContext,
                     excludedApps: excludedApps,
                     privacyEnabled: privacyOn,
                     knownTarget: knownTarget
@@ -5534,6 +5598,8 @@ public final class JarvisOrchestrator {
                     at: pt,
                     clickCount: clickCount,
                     rightButton: isRight,
+                    context: .init(pid: knownTarget?.pid ?? expectedPID, revision: gestureRevision),
+                    successDetail: "\(a.op) \(displayCoords)",
                     privacyShieldEnabled: privacyOn,
                     excludedAppNames: excludedApps,
                     displayCoords: displayCoords
@@ -5544,9 +5610,9 @@ public final class JarvisOrchestrator {
             let bgDetail: String? = alreadyDodged
                 ? await performClick()
                 : await withOverlayDodge(for: pt, performClick)
+            guard let bgDetail else { return .gestureStopped }
             state.moveAgentCursor(to: pt, clicked: true)
-            let base = bgDetail ?? "\(a.op) \(displayCoords)"
-            return SingleExecResult(base, clickedPoint: pt)
+            return SingleExecResult(bgDetail, clickedPoint: pt)
 
         case "drag":
             guard let x = a.x, let y = a.y, let ex = a.end_x, let ey = a.end_y else { return SingleExecResult("missing drag coords", failed: true) }
@@ -5557,26 +5623,27 @@ public final class JarvisOrchestrator {
                 return SingleExecResult("Blocked drag overlapping active confirmation card", failed: true)
             }
             let bgMode = state.backgroundModeEnabled
-            let performDrag: @MainActor () async -> Void = {
+            let context = InputInjector.GestureContext(pid: knownTarget?.pid ?? expectedPID, revision: gestureRevision)
+            let performDrag: @MainActor () async -> GestureOutcome = {
+                guard !Task.isCancelled, InputInjector.shared.gestureRevision == gestureRevision,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID else { return .cancelled }
                 await self.wakeUnfocusedWindowIfNeeded(
                     at: startPt,
+                    context: gestureContext,
                     excludedApps: excludedApps,
                     privacyEnabled: privacyOn,
                     knownTarget: knownTarget
                 )
-                await Task.detached(priority: .high) {
-                    if bgMode {
-                        InputInjector.shared.dragPreservingCursor(from: startPt, to: endPt)
-                    } else {
-                        InputInjector.shared.drag(from: startPt, to: endPt)
-                    }
-                }.value
+                return await InputInjector.performGesture { input in
+                    bgMode
+                        ? input.dragPreservingCursor(from: startPt, to: endPt, context: context)
+                        : input.drag(from: startPt, to: endPt, context: context)
+                }
             }
-            if alreadyDodged {
-                await performDrag()
-            } else {
-                await withOverlayDodge(for: startPt, secondPoint: endPt, performDrag)
-            }
+            let outcome = alreadyDodged
+                ? await performDrag()
+                : await withOverlayDodge(for: startPt, secondPoint: endPt, performDrag)
+            guard outcome == .completed else { return .gestureStopped }
             state.moveAgentCursor(to: endPt, clicked: true)
             let startCoords = formatFeedbackPoint(startPt, submittedX: a.x, submittedY: a.y)
             let endCoords = formatFeedbackPoint(endPt, submittedX: a.end_x, submittedY: a.end_y)
@@ -5587,29 +5654,25 @@ public final class JarvisOrchestrator {
             if let explicitPt, StatusPillController.shared.overlapsActiveConfirmation(explicitPt) {
                 return SingleExecResult("Blocked scroll overlapping active confirmation card", failed: true)
             }
-            let dy = Int32(a.dy ?? -6)
-            let dx = Int32(a.dx ?? 0)
+            guard let dy = Int32(exactly: a.dy ?? -6), let dx = Int32(exactly: a.dx ?? 0),
+                  knownTarget == nil || knownTarget?.pid == expectedPID else { return .gestureStopped }
             let bgMode = state.backgroundModeEnabled
             if !state.drawings.isEmpty {
                 state.clearEphemeralDrawings()
             }
             let scrollScreens = explicitPt == nil ? Self.screenVisibleFramesTopLeft() : []
             let scrollFront = explicitPt == nil ? NSWorkspace.shared.frontmostApplication : nil
-            let scrollFrontPID = scrollFront?.processIdentifier ?? 0
             let scrollFrontName = scrollFront?.localizedName ?? ""
             let scrollSelfBundle = Bundle.main.bundleIdentifier ?? ""
-            if let explicitPt, bgMode {
-                state.moveAgentCursor(to: explicitPt, clicked: false, autoHideAfter: 0.7)
-            }
-            await Task.detached(priority: .high) {
+            let outcome = await InputInjector.performGesture { input in
                 let targetPt: CGPoint?
                 let keepCursor: Bool
                 if let explicitPt {
                     targetPt = explicitPt
                     keepCursor = bgMode
                 } else {
-                    let cursor = InputInjector.shared.currentMouseLocation()
-                    let winFrame = scrollFrontPID > 0 ? AccessibilityEngine.shared.focusedWindowHint(for: scrollFrontPID)?.frame : nil
+                    guard let cursor = CGEvent(source: nil)?.location else { return .unavailable }
+                    let winFrame = AccessibilityEngine.shared.focusedWindowHint(for: expectedPID)?.frame
                     targetPt = Self.resolveFallbackScrollPoint(
                         cursor: cursor,
                         screens: scrollScreens,
@@ -5617,10 +5680,13 @@ public final class JarvisOrchestrator {
                         selfBundleID: scrollSelfBundle,
                         frontmostAppName: scrollFrontName
                     )
+                    if let hit = AccessibilityEngine.shared.hitTestElementDetailed(at: targetPt ?? cursor),
+                       hit.pid != expectedPID { return .wrongForeground }
                     keepCursor = true
                 }
-                InputInjector.shared.scroll(deltaY: dy, deltaX: dx, at: targetPt, preserveCursor: keepCursor)
-            }.value
+                return input.scroll(deltaY: dy, deltaX: dx, at: targetPt, preserveCursor: keepCursor, context: gestureContext)
+            }
+            guard outcome == .completed else { return .gestureStopped }
             return SingleExecResult("scrolled")
 
         case "key", "hotkey":
@@ -5991,11 +6057,13 @@ public final class JarvisOrchestrator {
     /// reusing `knownTarget` when already hit-tested and polling up to ~120 ms in 15 ms steps.
     private func wakeUnfocusedWindowIfNeeded(
         at point: CGPoint,
+        context: InputInjector.GestureContext,
         excludedApps: Set<String>,
         privacyEnabled: Bool = true,
         knownTarget: (pid: pid_t, appName: String, bundleID: String)? = nil
     ) async {
-        guard !AppState.shared.backgroundModeEnabled else { return }
+        guard !AppState.shared.backgroundModeEnabled, !Task.isCancelled,
+              InputInjector.shared.gestureRevision == context.revision else { return }
         let target: (pid: pid_t, appName: String, bundleID: String)
         if let knownTarget, knownTarget.pid > 0 {
             target = knownTarget
@@ -6009,12 +6077,14 @@ public final class JarvisOrchestrator {
             return
         }
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        guard !Task.isCancelled, frontPID == context.pid,
+              InputInjector.shared.gestureRevision == context.revision else { return }
         if target.pid == frontPID {
             let raised = await Task.detached(priority: .high) {
                 AccessibilityEngine.shared.raiseWindow(at: point, privacyShieldEnabled: privacyEnabled, excludedAppNames: excludedApps)
             }.value
             guard raised else { return }
-            for _ in 0..<8 {
+            for _ in 0..<8 where !Task.isCancelled && InputInjector.shared.gestureRevision == context.revision {
                 if let focused = await Self.focusedWindowHintOffMain(for: frontPID)?.frame, focused.contains(point) {
                     break
                 }
@@ -6027,7 +6097,7 @@ public final class JarvisOrchestrator {
             _ = await Task.detached(priority: .high) {
                 AccessibilityEngine.shared.raiseWindow(at: point, privacyShieldEnabled: privacyEnabled, excludedAppNames: excludedApps)
             }.value
-            for _ in 0..<8 {
+            for _ in 0..<8 where !Task.isCancelled && InputInjector.shared.gestureRevision == context.revision {
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
                     break
                 }
@@ -7302,13 +7372,14 @@ public final class JarvisOrchestrator {
         at pt: CGPoint,
         clickCount: Int,
         rightButton: Bool,
+        context: InputInjector.GestureContext,
+        successDetail: String = "clicked",
         privacyShieldEnabled: Bool = true,
         excludedAppNames: Set<String> = [],
         displayCoords: String? = nil
     ) async -> String? {
-        if StatusPillController.shared.overlapsActiveConfirmation(pt) {
-            return "Blocked click overlapping active confirmation card"
-        }
+        guard !Task.isCancelled, InputInjector.shared.gestureRevision == context.revision,
+              !StatusPillController.shared.overlapsActiveConfirmation(pt) else { return nil }
         let coords = displayCoords ?? "(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
         if AppState.shared.backgroundModeEnabled {
             // Animate ONLY Jarvis's custom HUD cursor — NEVER physically glide the user's OS mouse!
@@ -7318,22 +7389,24 @@ public final class JarvisOrchestrator {
                     AccessibilityEngine.shared.backgroundPress(
                         at: pt,
                         privacyShieldEnabled: privacyShieldEnabled,
-                        excludedAppNames: excludedAppNames
+                        excludedAppNames: excludedAppNames,
+                        revision: context.revision
                     )
                 }.value
                 if ax.ok {
                     return displayCoords != nil ? "Background AXPress at \(coords)" : ax.detail
                 }
+                guard ax.allowFallback else { return nil }
             }
-            await Task.detached(priority: .high) {
-                InputInjector.shared.clickPreservingCursor(at: pt, clickCount: clickCount, rightButton: rightButton)
-            }.value
-            return "background click \(coords) (cursor restored)"
+            let outcome = await InputInjector.performGesture {
+                $0.clickPreservingCursor(at: pt, clickCount: clickCount, rightButton: rightButton, context: context)
+            }
+            return outcome == .completed ? "background click \(coords) (cursor restored)" : nil
         }
-        await Task.detached(priority: .high) {
-            InputInjector.shared.click(at: pt, clickCount: clickCount, rightButton: rightButton)
-        }.value
-        return nil
+        let outcome = await InputInjector.performGesture {
+            $0.click(at: pt, clickCount: clickCount, rightButton: rightButton, context: context)
+        }
+        return outcome == .completed ? successDetail : nil
     }
 
     private func recordJevUsage(inputTokens: Int) {
